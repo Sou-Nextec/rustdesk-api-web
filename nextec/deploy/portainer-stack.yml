@@ -6,6 +6,9 @@
 #   URL_PAINEL    padrão https://painel-remoto.nex.tec.br (a API emite autorização e instalação com este endereço;
 #                 https, sem porta, caminho, credencial ou IP. Vazia na API, ela deriva do domínio acessado)
 #   PASTA_DADOS   padrão /opt/rustdesk-nextec (guarda data/ e api/ no disco da VPS)
+#   SENHA_FOLGA_MINUTOS  opcional, padrão 15: a troca automática de senha espera o técnico desconectar e mais estes
+#                 minutos (0 a 120; 0 desliga a espera)
+#   SENHA_ATRASO_MAX_HORAS  opcional, padrão 12: atraso máximo da troca com sessão aberta (1 a 24)
 # Gerador de clientes (rdgen), em ${URL_PAINEL}/gerador. Variáveis do serviço "rdgen":
 #   GERADOR_GH_USER      usuário do GitHub dono do repositório rdgen (padrão Sou-Nextec)
 #   GERADOR_GH_TOKEN     obrigatória para o gerador (token do GitHub com permissão de Actions no repositório rdgen)
@@ -66,6 +69,8 @@ services:
       - RUSTDESK_API_RUSTDESK_API_SERVER=${URL_PAINEL:-https://painel-remoto.nex.tec.br}
       # endereço emitido nas autorizações do agente; vazio = a API deriva do domínio acessado (https)
       - NEXTEC_PANEL_URL=${URL_PAINEL:-}
+      - NEXTEC_ROTATION_DEFER_GRACE_MINUTES=${SENHA_FOLGA_MINUTOS:-}
+      - NEXTEC_ROTATION_DEFER_MAX_HOURS=${SENHA_ATRASO_MAX_HORAS:-}
       - NX_RDGEN_INTERNAL_URL=http://rdgen:8000
       - NX_RDGEN_SHARED_SECRET=${GERADOR_SH_SECRET:-${SH_SECRET:-}}
       - RUSTDESK_API_KEY_FILE=/data/id_ed25519.pub

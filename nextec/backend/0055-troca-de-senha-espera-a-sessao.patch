@@ -1,0 +1,321 @@
+diff --git a/service/nextec_policy.go b/service/nextec_policy.go
+index b10a84c..23bdff1 100644
+--- a/service/nextec_policy.go
++++ b/service/nextec_policy.go
+@@ -155,7 +155,8 @@ var (
+ 	nextecSessMu     sync.Mutex
+ 	nextecAlive      = map[string]nextecAliveEntry{}
+ 	nextecToDisconn  = map[string][]int64{}
+-	nextecAliveFresh = int64(90) // segundos sem heartbeat = considera encerrado
++	nextecLastConnAt = map[string]int64{} // último heartbeat com conexão aberta (ou o fim dela), por máquina
++	nextecAliveFresh = int64(90)          // segundos sem heartbeat = considera encerrado
+ 	nextecPeerOkRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+ )
+ 
+@@ -164,10 +165,15 @@ func NextecHeartbeat(peerID string, conns []int64, clientModified int64) map[str
+ 	resp := map[string]interface{}{}
+ 	nextecSessMu.Lock()
+ 	if len(conns) == 0 {
++		if _, had := nextecAlive[peerID]; had {
++			// A conexão acabou agora: conta o fim para o adiamento da troca de senha (nextec_rotation_defer.go).
++			nextecLastConnAt[peerID] = time.Now().Unix()
++		}
+ 		delete(nextecAlive, peerID)
+ 		delete(nextecToDisconn, peerID)
+ 	} else {
+ 		nextecAlive[peerID] = nextecAliveEntry{Conns: conns, At: time.Now().Unix()}
++		nextecLastConnAt[peerID] = time.Now().Unix()
+ 		if d := nextecToDisconn[peerID]; len(d) > 0 {
+ 			resp["disconnect"] = d
+ 			delete(nextecToDisconn, peerID)
+diff --git a/service/nextec_rotation_defer.go b/service/nextec_rotation_defer.go
+new file mode 100644
+index 0000000..58201a2
+--- /dev/null
++++ b/service/nextec_rotation_defer.go
+@@ -0,0 +1,87 @@
++package service
++
++import (
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Adiamento da troca automática de senha durante o atendimento.
++//
++// Problema: a troca agendada acontecia mesmo com técnico conectado. O app RustDesk guarda a senha usada no início da
++// sessão e a reaproveita na reconexão automática (queda de rede) e nas janelas novas abertas de dentro da sessão
++// (Transferir arquivos, terminal, encaminhamento de porta: conn_token do cliente). Com a senha trocada no meio, essas
++// conexões caíam em "senha incorreta" e o técnico tinha de buscar a senha nova no painel.
++//
++// Regra: enquanto a máquina informa conexão aberta no heartbeat, e por um tempo de folga depois do fim dela, a troca
++// agendada espera. Limite de segurança: a troca nunca atrasa mais que o máximo configurado (teto fixo de 24 h), mesmo
++// com sessão aberta. A troca manual (Trocar agora) e a primeira senha da máquina nunca esperam.
++//
++// Configuração (variáveis de ambiente do serviço do painel; valor inválido é ignorado com aviso no log e vale o padrão):
++//   NEXTEC_ROTATION_DEFER_GRACE_MINUTES  folga depois do fim da conexão, 0 a 120 (padrão 15; 0 desliga o adiamento)
++//   NEXTEC_ROTATION_DEFER_MAX_HOURS      atraso máximo da troca, 1 a 24 (padrão 12)
++
++const (
++	nextecDeferGraceDefault = 15
++	nextecDeferGraceMax     = 120
++	nextecDeferMaxDefault   = 12
++	nextecDeferMaxCeiling   = 24
++)
++
++var nextecDeferWarnOnce sync.Map
++
++func nextecDeferEnvInt(name string, def, min, max int) int {
++	raw := strings.TrimSpace(os.Getenv(name))
++	if raw == "" {
++		return def
++	}
++	v, err := strconv.Atoi(raw)
++	if err != nil || v < min || v > max {
++		if _, seen := nextecDeferWarnOnce.LoadOrStore(name+"="+raw, true); !seen && Logger != nil {
++			Logger.Warnf("%s=%q inválido (aceito de %d a %d); usando o padrão %d", name, raw, min, max, def)
++		}
++		return def
++	}
++	return v
++}
++
++// nextecRotationDeferConfig devolve a folga depois da conexão e o atraso máximo, já validados.
++func nextecRotationDeferConfig() (grace, maxDelay time.Duration) {
++	g := nextecDeferEnvInt("NEXTEC_ROTATION_DEFER_GRACE_MINUTES", nextecDeferGraceDefault, 0, nextecDeferGraceMax)
++	m := nextecDeferEnvInt("NEXTEC_ROTATION_DEFER_MAX_HOURS", nextecDeferMaxDefault, 1, nextecDeferMaxCeiling)
++	return time.Duration(g) * time.Minute, time.Duration(m) * time.Hour
++}
++
++// NextecPeerInSession diz se a máquina tem conexão aberta agora (heartbeat recente com conexões) ou se a última
++// terminou há menos de `grace`.
++func NextecPeerInSession(peerID string, now int64, grace time.Duration) bool {
++	nextecSessMu.Lock()
++	defer nextecSessMu.Unlock()
++	if e, ok := nextecAlive[peerID]; ok && len(e.Conns) > 0 && now-e.At <= nextecAliveFresh {
++		return true
++	}
++	last, ok := nextecLastConnAt[peerID]
++	if !ok {
++		return false
++	}
++	// Uma conexão que parou de mandar heartbeat conta a partir do último aviso recebido.
++	if now-last < int64(grace/time.Second) {
++		return true
++	}
++	delete(nextecLastConnAt, peerID)
++	return false
++}
++
++// nextecShouldDeferRotation decide se a troca agendada (já vencida em nextRotationAt) espera o fim do atendimento.
++func nextecShouldDeferRotation(peerID string, nextRotationAt, now int64) bool {
++	grace, maxDelay := nextecRotationDeferConfig()
++	if grace <= 0 || nextRotationAt <= 0 {
++		return false
++	}
++	if now-nextRotationAt >= int64(maxDelay/time.Second) {
++		return false // limite de segurança: a troca não atrasa além do máximo
++	}
++	return NextecPeerInSession(peerID, now, grace)
++}
+diff --git a/service/nextec_rotation_defer_test.go b/service/nextec_rotation_defer_test.go
+new file mode 100644
+index 0000000..14d0b3b
+--- /dev/null
++++ b/service/nextec_rotation_defer_test.go
+@@ -0,0 +1,167 @@
++package service
++
++import (
++	"testing"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"gorm.io/gorm"
++)
++
++// Isola o estado em memória das conexões (heartbeat) entre os testes.
++func resetNextecSessions(t *testing.T) {
++	t.Helper()
++	nextecSessMu.Lock()
++	oldAlive, oldDisc, oldLast := nextecAlive, nextecToDisconn, nextecLastConnAt
++	nextecAlive, nextecToDisconn, nextecLastConnAt = map[string]nextecAliveEntry{}, map[string][]int64{}, map[string]int64{}
++	nextecSessMu.Unlock()
++	t.Cleanup(func() {
++		nextecSessMu.Lock()
++		nextecAlive, nextecToDisconn, nextecLastConnAt = oldAlive, oldDisc, oldLast
++		nextecSessMu.Unlock()
++	})
++}
++
++// Senha já em uso e troca agendada vencida há `overdue`.
++func dueRotationDB(t *testing.T, overdue time.Duration) (*gorm.DB, string, string) {
++	t.Helper()
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	due := time.Now().Add(-overdue).Unix()
++	if err := db.Model(&model.NextecDeviceSecret{}).Where("peer_id = ?", peerID).Update("next_rotation_at", due).Error; err != nil {
++		t.Fatal(err)
++	}
++	resetNextecSessions(t)
++	return db, peerID, token
++}
++
++func syncV1(t *testing.T, peerID, token string) *NextecAgentSync {
++	t.Helper()
++	st, err := NextecAgentSyncStateWithCapabilities("rotation-defer-test", peerID, token, []string{"transaction_v1"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return st
++}
++
++// Regressão (CORRECOES: troca de senha durante o atendimento): com técnico conectado, a troca agendada não acontece,
++// porque a reconexão automática e a Transferência de arquivos reaproveitam a senha do início da sessão.
++func TestRotationDeferredWhileTechnicianConnected(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	NextecHeartbeat(peerID, []int64{7}, 0)
++
++	st := syncV1(t, peerID, token)
++	if st.Rotate || st.Operation != nil || !st.Managed {
++		t.Fatalf("troca deveria esperar o fim da sessão: %#v", st)
++	}
++}
++
++func TestRotationWaitsGraceAfterSessionEndsThenRotates(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	NextecHeartbeat(peerID, nil, 0) // a conexão caiu agora (pode ser queda de rede com reconexão automática)
++
++	if st := syncV1(t, peerID, token); st.Rotate || st.Operation != nil {
++		t.Fatalf("logo depois do fim da sessão a troca ainda espera a folga: %#v", st)
++	}
++
++	nextecSessMu.Lock()
++	nextecLastConnAt[peerID] = time.Now().Add(-16 * time.Minute).Unix()
++	nextecSessMu.Unlock()
++	st := syncV1(t, peerID, token)
++	if !st.Rotate || st.Operation == nil {
++		t.Fatalf("passada a folga, a troca precisa acontecer: %#v", st)
++	}
++}
++
++func TestRotationNotDeferredWithoutSession(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	if st := syncV1(t, peerID, token); !st.Rotate || st.Operation == nil {
++		t.Fatalf("sem sessão a troca segue o horário: %#v", st)
++	}
++}
++
++func TestStaleHeartbeatCountsFromLastNotice(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	// App parou de avisar há 20 min (máquina desligada no meio da sessão): passou a folga de 15 min.
++	old := time.Now().Add(-20 * time.Minute).Unix()
++	nextecSessMu.Lock()
++	nextecAlive[peerID] = nextecAliveEntry{Conns: []int64{7}, At: old}
++	nextecLastConnAt[peerID] = old
++	nextecSessMu.Unlock()
++	if st := syncV1(t, peerID, token); !st.Rotate {
++		t.Fatalf("heartbeat parado não pode adiar para sempre: %#v", st)
++	}
++}
++
++func TestManualRotationIsNeverDeferred(t *testing.T) {
++	db, peerID, token := dueRotationDB(t, -time.Hour) // nem vencida ainda
++	if err := db.Model(&model.NextecDeviceSecret{}).Where("peer_id = ?", peerID).Update("force_rotate", true).Error; err != nil {
++		t.Fatal(err)
++	}
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	if st := syncV1(t, peerID, token); !st.Rotate || st.Operation == nil {
++		t.Fatalf("Trocar agora não espera a sessão: %#v", st)
++	}
++}
++
++func TestRotationDeferralHasSecurityCeiling(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, 13*time.Hour) // padrão: no máximo 12 h de atraso
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	if st := syncV1(t, peerID, token); !st.Rotate || st.Operation == nil {
++		t.Fatalf("passado o atraso máximo a troca acontece mesmo com sessão: %#v", st)
++	}
++}
++
++func TestRotationDeferConfig(t *testing.T) {
++	cases := []struct {
++		grace, max       string
++		wantGrace, wantM time.Duration
++	}{
++		{"", "", 15 * time.Minute, 12 * time.Hour},
++		{"0", "1", 0, time.Hour},
++		{"30", "24", 30 * time.Minute, 24 * time.Hour},
++		{"-1", "25", 15 * time.Minute, 12 * time.Hour},  // fora da faixa: padrão (24 h é o teto de segurança)
++		{"abc", "0", 15 * time.Minute, 12 * time.Hour},  // inválido: padrão
++		{"121", " 6 ", 15 * time.Minute, 6 * time.Hour}, // acima de 120 min: padrão
++	}
++	for _, c := range cases {
++		t.Setenv("NEXTEC_ROTATION_DEFER_GRACE_MINUTES", c.grace)
++		t.Setenv("NEXTEC_ROTATION_DEFER_MAX_HOURS", c.max)
++		g, m := nextecRotationDeferConfig()
++		if g != c.wantGrace || m != c.wantM {
++			t.Errorf("grace=%q max=%q: obtido %v/%v, esperado %v/%v", c.grace, c.max, g, m, c.wantGrace, c.wantM)
++		}
++	}
++}
++
++func TestRotationDeferDisabledByZeroGrace(t *testing.T) {
++	t.Setenv("NEXTEC_ROTATION_DEFER_GRACE_MINUTES", "0")
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	if st := syncV1(t, peerID, token); !st.Rotate {
++		t.Fatalf("folga 0 desliga o adiamento: %#v", st)
++	}
++}
++
++func TestLegacyAgentRotationAlsoDeferred(t *testing.T) {
++	db, peerID, token := transactionTestDB(t, 0, 3, true)
++	if err := db.Model(&model.NextecDeviceSecret{}).Where("peer_id = ?", peerID).Update("next_rotation_at", time.Now().Add(-time.Minute).Unix()).Error; err != nil {
++		t.Fatal(err)
++	}
++	resetNextecSessions(t)
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	st, err := NextecAgentSyncState("rotation-defer-legacy", peerID, token)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st.Rotate {
++		t.Fatalf("agente antigo também espera a sessão: %#v", st)
++	}
++	NextecHeartbeat(peerID, nil, 0)
++	nextecSessMu.Lock()
++	nextecLastConnAt[peerID] = time.Now().Add(-time.Hour).Unix()
++	nextecSessMu.Unlock()
++	if st, _ = NextecAgentSyncState("rotation-defer-legacy", peerID, token); !st.Rotate {
++		t.Fatalf("agente antigo troca depois da folga: %#v", st)
++	}
++}
+diff --git a/service/nextec_secret.go b/service/nextec_secret.go
+index 0080fb3..7a68e3e 100644
+--- a/service/nextec_secret.go
++++ b/service/nextec_secret.go
+@@ -442,7 +442,7 @@ func NextecAgentSyncWith(ip, peerID, token string, capabilities []string, report
+ 		if !enabled {
+ 			return &NextecAgentSync{UpgradeRequired: true, ApproveMode: "password", VerificationMethod: "use-permanent-password"}, nil
+ 		}
+-		rotate := d.ActiveEnc == "" || d.ForceRotate || now >= d.NextRotationAt
++		rotate := d.ActiveEnc == "" || d.ForceRotate || (now >= d.NextRotationAt && !nextecShouldDeferRotation(peerID, d.NextRotationAt, now))
+ 		return &NextecAgentSync{
+ 			Managed: true, Rotate: rotate, Interval: interval, UpgradeRequired: true,
+ 			ApproveMode: "password", VerificationMethod: "use-permanent-password",
+@@ -547,6 +547,11 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
+ 			if d.ActiveEnc != "" && !d.ForceRotate && now < d.NextRotationAt {
+ 				return nil
+ 			}
++			// Troca agendada com técnico conectado: adia (nextec_rotation_defer.go). A troca manual (Trocar agora) e a
++			// primeira senha não esperam.
++			if d.ActiveEnc != "" && !d.ForceRotate && nextecShouldDeferRotation(peerID, d.NextRotationAt, now) {
++				return nil
++			}
+ 			operationID := randomHex(32)
+ 			pendingVersion := d.Version + 1
+ 			res := tx.Model(&model.NextecDeviceSecret{}).
