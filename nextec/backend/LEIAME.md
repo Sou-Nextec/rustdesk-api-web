@@ -481,3 +481,18 @@ Correção (aplica depois do 0053). No upstream, quem não é admin via na aba G
 - `GET /api/device-group/accessible` para quem não é admin devolve só os grupos dessas máquinas (`NextecGroupTabDeviceGroups`). Admin continua recebendo todos.
 - Tirar a regra tira as máquinas da aba na consulta seguinte.
 - Teste: `service/nextec_group_tab_test.go` (`TestGroupTabShowsPeersGrantedToTeamAndPerson`), que falha com o filtro antigo só por `user_id`.
+
+## Patch 0055: troca de senha automática espera o fim do atendimento
+
+Correção (aplica depois do 0054). A troca agendada do cofre acontecia mesmo com técnico conectado. O app RustDesk guarda a senha do início da sessão e a reaproveita na reconexão automática (queda de rede) e nas janelas abertas de dentro da sessão (Transferir arquivos, terminal, encaminhamento de porta, pelo `conn_token` do cliente). Com a senha trocada no meio, essas conexões caíam em "senha incorreta".
+
+- O heartbeat do app (`NextecHeartbeat`) passa a guardar, por máquina, a última vez que havia conexão aberta (`nextecLastConnAt`, em memória).
+- No sync do agente (protocolo transacional e legado), a troca agendada já vencida espera enquanto a máquina tem conexão aberta e por uma folga depois do fim dela (`nextecShouldDeferRotation`, `service/nextec_rotation_defer.go`).
+- Não esperam: a primeira senha da máquina, o "Trocar agora" (`force_rotate`) e uma operação pendente já criada (recuperação).
+- Limite de segurança: a troca nunca atrasa mais que o máximo configurado, com teto fixo de 24 h; heartbeat parado conta a partir do último aviso (máquina desligada no meio da sessão não adia para sempre).
+- Painel reiniciado: o estado das sessões fica em memória e o servidor de conexões roda em outro contêiner. Nos primeiros `nextecAliveFresh` segundos (90) depois de o painel subir, ainda sem heartbeat, a troca agendada espera; com conexão aberta o app avisa a cada 3 s, então o estado se recompõe nesse intervalo. O teto de atraso continua valendo. Testes: `TestRotationWaitsHeartbeatAfterPanelRestart`, `TestPanelRestartWithoutSessionRotatesAfterWarmup`, `TestPanelRestartKeepsSecurityCeiling`.
+- Folga depois do reinício: o fim de uma sessão que terminou pouco antes de o painel reiniciar ficava só em memória. O heartbeat do app (autenticado pelo uuid) passa a gravar `nextec_device_secrets.last_session_at` (coluna nova, migração aditiva): no máximo a cada 30 s com conexão aberta e na hora em que a sessão termina. O sync usa esse horário (mais 30 s de margem) para manter a folga depois do reinício. A auditoria de conexões não é usada: uma linha aberta sem encerramento (aviso perdido) não dá folga nova a cada reinício. Testes: `TestGraceSurvivesPanelRestart`, `TestOldOpenAuditDoesNotDeferAfterRestart`, `TestHeartbeatPersistsLastSession`, `TestRestartGraceKeepsSecurityCeiling`.
+- Configuração no serviço do painel (valor inválido é ignorado com aviso no log e vale o padrão):
+  - `NEXTEC_ROTATION_DEFER_GRACE_MINUTES`: folga depois do fim da conexão, 0 a 120, padrão 15 (0 desliga o adiamento).
+  - `NEXTEC_ROTATION_DEFER_MAX_HOURS`: atraso máximo da troca, 1 a 24, padrão 12.
+- Testes: `service/nextec_rotation_defer_test.go` (`TestRotationDeferredWhileTechnicianConnected` e `TestLegacyAgentRotationAlsoDeferred` falham no código antigo; demais cobrem folga, heartbeat parado, Trocar agora, teto e configuração).
