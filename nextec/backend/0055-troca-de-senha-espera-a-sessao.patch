@@ -30,10 +30,10 @@ index b10a84c..23bdff1 100644
  			delete(nextecToDisconn, peerID)
 diff --git a/service/nextec_rotation_defer.go b/service/nextec_rotation_defer.go
 new file mode 100644
-index 0000000..58201a2
+index 0000000..415a12f
 --- /dev/null
 +++ b/service/nextec_rotation_defer.go
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,99 @@
 +package service
 +
 +import (
@@ -52,7 +52,8 @@ index 0000000..58201a2
 +// conexões caíam em "senha incorreta" e o técnico tinha de buscar a senha nova no painel.
 +//
 +// Regra: enquanto a máquina informa conexão aberta no heartbeat, e por um tempo de folga depois do fim dela, a troca
-+// agendada espera. Limite de segurança: a troca nunca atrasa mais que o máximo configurado (teto fixo de 24 h), mesmo
++// agendada espera. Depois de reiniciar o painel (estado em memória vazio), a troca agendada espera o primeiro ciclo de
++// heartbeat (nextecAliveFresh). Limite de segurança: a troca nunca atrasa mais que o máximo configurado (teto fixo de 24 h), mesmo
 +// com sessão aberta. A troca manual (Trocar agora) e a primeira senha da máquina nunca esperam.
 +//
 +// Configuração (variáveis de ambiente do serviço do painel; valor inválido é ignorado com aviso no log e vale o padrão):
@@ -67,6 +68,11 @@ index 0000000..58201a2
 +)
 +
 +var nextecDeferWarnOnce sync.Map
++
++// nextecSessStartedAt marca a subida do processo. As conexões abertas ficam só em memória (heartbeat): logo depois de
++// reiniciar o painel, ainda não se sabe quem está conectado. Durante nextecAliveFresh segundos (o app manda heartbeat a
++// cada 3 s com conexão aberta e a cada 15 s sem), a troca agendada espera o estado se recompor.
++var nextecSessStartedAt = time.Now().Unix()
 +
 +func nextecDeferEnvInt(name string, def, min, max int) int {
 +	raw := strings.TrimSpace(os.Getenv(name))
@@ -119,14 +125,20 @@ index 0000000..58201a2
 +	if now-nextRotationAt >= int64(maxDelay/time.Second) {
 +		return false // limite de segurança: a troca não atrasa além do máximo
 +	}
++	nextecSessMu.Lock()
++	aquecendo := now-nextecSessStartedAt < nextecAliveFresh
++	nextecSessMu.Unlock()
++	if aquecendo {
++		return true // painel acabou de subir: sem heartbeat ainda, não dá para afirmar que não há sessão
++	}
 +	return NextecPeerInSession(peerID, now, grace)
 +}
 diff --git a/service/nextec_rotation_defer_test.go b/service/nextec_rotation_defer_test.go
 new file mode 100644
-index 0000000..14d0b3b
+index 0000000..31c8f6c
 --- /dev/null
 +++ b/service/nextec_rotation_defer_test.go
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,209 @@
 +package service
 +
 +import (
@@ -141,12 +153,13 @@ index 0000000..14d0b3b
 +func resetNextecSessions(t *testing.T) {
 +	t.Helper()
 +	nextecSessMu.Lock()
-+	oldAlive, oldDisc, oldLast := nextecAlive, nextecToDisconn, nextecLastConnAt
++	oldAlive, oldDisc, oldLast, oldStart := nextecAlive, nextecToDisconn, nextecLastConnAt, nextecSessStartedAt
 +	nextecAlive, nextecToDisconn, nextecLastConnAt = map[string]nextecAliveEntry{}, map[string][]int64{}, map[string]int64{}
++	nextecSessStartedAt = time.Now().Add(-time.Hour).Unix() // painel no ar há tempo: estado de heartbeat já completo
 +	nextecSessMu.Unlock()
 +	t.Cleanup(func() {
 +		nextecSessMu.Lock()
-+		nextecAlive, nextecToDisconn, nextecLastConnAt = oldAlive, oldDisc, oldLast
++		nextecAlive, nextecToDisconn, nextecLastConnAt, nextecSessStartedAt = oldAlive, oldDisc, oldLast, oldStart
 +		nextecSessMu.Unlock()
 +	})
 +}
@@ -292,6 +305,47 @@ index 0000000..14d0b3b
 +	nextecSessMu.Unlock()
 +	if st, _ = NextecAgentSyncState("rotation-defer-legacy", peerID, token); !st.Rotate {
 +		t.Fatalf("agente antigo troca depois da folga: %#v", st)
++	}
++}
++
++// Regressão (revisão do PR #136): o painel reiniciou com o técnico conectado. O estado das sessões fica em memória e o
++// servidor de conexões roda em outro contêiner; se o agente sincroniza antes do primeiro heartbeat do app, a troca não
++// pode ser liberada.
++func TestRotationWaitsHeartbeatAfterPanelRestart(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	nextecSessMu.Lock()
++	nextecSessStartedAt = time.Now().Unix() // acabou de subir, nenhum heartbeat ainda
++	nextecSessMu.Unlock()
++	if st := syncV1(t, peerID, token); st.Rotate || st.Operation != nil {
++		t.Fatalf("logo depois de reiniciar o painel a troca espera o estado das sessões: %#v", st)
++	}
++	// Primeiro heartbeat chegou com a sessão aberta: continua esperando, agora pela sessão.
++	NextecHeartbeat(peerID, []int64{9}, 0)
++	nextecSessMu.Lock()
++	nextecSessStartedAt = time.Now().Add(-2 * time.Minute).Unix()
++	nextecSessMu.Unlock()
++	if st := syncV1(t, peerID, token); st.Rotate {
++		t.Fatalf("sessão recomposta pelo heartbeat continua adiando: %#v", st)
++	}
++}
++
++func TestPanelRestartWithoutSessionRotatesAfterWarmup(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, time.Minute)
++	nextecSessMu.Lock()
++	nextecSessStartedAt = time.Now().Add(-time.Duration(nextecAliveFresh+1) * time.Second).Unix()
++	nextecSessMu.Unlock()
++	if st := syncV1(t, peerID, token); !st.Rotate {
++		t.Fatalf("passado o primeiro ciclo de heartbeat sem sessão, a troca segue o horário: %#v", st)
++	}
++}
++
++func TestPanelRestartKeepsSecurityCeiling(t *testing.T) {
++	_, peerID, token := dueRotationDB(t, 13*time.Hour)
++	nextecSessMu.Lock()
++	nextecSessStartedAt = time.Now().Unix()
++	nextecSessMu.Unlock()
++	if st := syncV1(t, peerID, token); !st.Rotate {
++		t.Fatalf("o teto de atraso vale também logo depois de reiniciar: %#v", st)
 +	}
 +}
 diff --git a/service/nextec_secret.go b/service/nextec_secret.go

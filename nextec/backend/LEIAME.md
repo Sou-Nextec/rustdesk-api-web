@@ -490,6 +490,7 @@ Correção (aplica depois do 0054). A troca agendada do cofre acontecia mesmo co
 - No sync do agente (protocolo transacional e legado), a troca agendada já vencida espera enquanto a máquina tem conexão aberta e por uma folga depois do fim dela (`nextecShouldDeferRotation`, `service/nextec_rotation_defer.go`).
 - Não esperam: a primeira senha da máquina, o "Trocar agora" (`force_rotate`) e uma operação pendente já criada (recuperação).
 - Limite de segurança: a troca nunca atrasa mais que o máximo configurado, com teto fixo de 24 h; heartbeat parado conta a partir do último aviso (máquina desligada no meio da sessão não adia para sempre).
+- Painel reiniciado: o estado das sessões fica em memória e o servidor de conexões roda em outro contêiner. Nos primeiros `nextecAliveFresh` segundos (90) depois de o painel subir, ainda sem heartbeat, a troca agendada espera; com conexão aberta o app avisa a cada 3 s, então o estado se recompõe nesse intervalo. O teto de atraso continua valendo. Testes: `TestRotationWaitsHeartbeatAfterPanelRestart`, `TestPanelRestartWithoutSessionRotatesAfterWarmup`, `TestPanelRestartKeepsSecurityCeiling`.
 - Configuração no serviço do painel (valor inválido é ignorado com aviso no log e vale o padrão):
   - `NEXTEC_ROTATION_DEFER_GRACE_MINUTES`: folga depois do fim da conexão, 0 a 120, padrão 15 (0 desliga o adiamento).
   - `NEXTEC_ROTATION_DEFER_MAX_HOURS`: atraso máximo da troca, 1 a 24, padrão 12.
