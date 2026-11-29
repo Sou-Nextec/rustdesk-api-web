@@ -17,28 +17,76 @@ export function tokenProblem (value) {
   return ''
 }
 
+const posInt = (v) => Number.isSafeInteger(v) && v > 0 ? v : 0
+const str = (v) => typeof v === 'string' ? v : ''
+
 // Resposta do GET /nextec/gen-token normalizada (null, campos ausentes ou tipos errados não quebram a tela).
+// mode: 'app' (App do GitHub, renova sozinho), 'token' (token pessoal) ou '' (variável da stack).
 export function normalizeStatus (res) {
   const d = (res && typeof res === 'object' && res.data && typeof res.data === 'object') ? res.data : {}
+  const a = d.app && typeof d.app === 'object' ? d.app : {}
+  const app = {
+    configured: a.configured === true,
+    appId: posInt(a.app_id),
+    installationId: posInt(a.installation_id),
+    setAt: posInt(a.set_at),
+    setBy: str(a.set_by),
+    keyFingerprint: /^[0-9a-f]{16}$/.test(str(a.key_fingerprint)) ? a.key_fingerprint : '',
+  }
+  const configured = d.configured === true
+  const mode = app.configured ? 'app' : (configured ? 'token' : '')
   return {
-    configured: d.configured === true,
-    setAt: Number.isFinite(d.set_at) && d.set_at > 0 ? d.set_at : 0,
-    setBy: typeof d.set_by === 'string' ? d.set_by : '',
-    last4: typeof d.last4 === 'string' ? d.last4.slice(-4) : '',
-    repo: typeof d.repo === 'string' && d.repo ? d.repo : 'Sou-Nextec/rdgen',
+    configured,
+    setAt: posInt(d.set_at),
+    setBy: str(d.set_by),
+    last4: str(d.last4).slice(-4),
+    repo: str(d.repo) || 'Sou-Nextec/rdgen',
+    mode,
+    app,
   }
 }
 
-// Frase de situação para a tela (sem nunca exibir o token).
-export function statusText (st, locale = 'pt-BR') {
-  if (!st || !st.configured) return 'Nenhum token cadastrado no painel. O gerador usa o token da stack (Portainer).'
-  const when = st.setAt ? new Date(st.setAt * 1000).toLocaleString(locale, { dateStyle: 'short', timeStyle: 'short' }) : ''
-  const parts = ['Token cadastrado']
-  if (st.last4) parts.push(`terminado em ${st.last4}`)
+const quando = (ts, locale) => ts ? new Date(ts * 1000).toLocaleString(locale, { dateStyle: 'short', timeStyle: 'short' }) : ''
+
+function frase (inicio, setAt, setBy, locale) {
+  const parts = [inicio]
+  const when = quando(setAt, locale)
   if (when) parts.push(`em ${when}`)
-  if (st.setBy) parts.push(`por ${st.setBy}`)
+  if (setBy) parts.push(`por ${setBy}`)
   return parts.join(' ') + '.'
 }
+
+// Frase de situação para a tela (sem nunca exibir token nem chave).
+export function statusText (st, locale = 'pt-BR') {
+  if (st && st.mode === 'app') {
+    return frase(`Usando o App do GitHub ${st.app.appId || ''}`.trim() + ': o token é renovado sozinho a cada geração. Cadastrado',
+      st.app.setAt, st.app.setBy, locale)
+  }
+  if (!st || !st.configured) return 'Nenhum App nem token cadastrado no painel. O gerador usa o token da stack (Portainer).'
+  return frase('Usando o token pessoal' + (st.last4 ? ` terminado em ${st.last4}` : '') + '. Ele vence e precisa ser trocado à mão; prefira o App do GitHub. Cadastrado',
+    st.setAt, st.setBy, locale)
+}
+
+export function appIdProblem (value) {
+  const v = String(value ?? '').trim()
+  if (!v) return 'Informe o App ID.'
+  if (!/^[1-9][0-9]{0,15}$/.test(v)) return 'O App ID é só o número que aparece no topo da página do App (ex.: 1234567).'
+  return ''
+}
+
+// Conferência leve da chave (a API valida de verdade). Nunca guardar a chave fora do campo do diálogo.
+export function privateKeyProblem (value) {
+  const v = String(value ?? '').trim()
+  if (!v) return 'Envie o arquivo .pem da chave privada do App ou cole o conteúdo.'
+  if (v.length > 16384) return 'Arquivo grande demais para uma chave privada.'
+  if (!/^-----BEGIN (RSA )?PRIVATE KEY-----[\s\S]+-----END (RSA )?PRIVATE KEY-----$/.test(v)) {
+    return 'Isso não parece a chave privada do App. Use o arquivo .pem baixado em "Generate a private key", inteiro.'
+  }
+  return ''
+}
+
+// Página do GitHub para criar o App na organização.
+export const NEW_APP_URL = 'https://github.com/organizations/Sou-Nextec/settings/apps/new'
 
 // Link do GitHub que já abre o formulário do token refinado (o administrador escolhe o repositório e a validade).
 export const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new'

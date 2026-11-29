@@ -115,3 +115,6 @@ export const genTokenGet = () => request({ url: '/nextec/gen-token' })
 // silent: o erro (ex.: token vencido) aparece no próprio campo do diálogo
 export const genTokenSet = (token) => request({ url: '/nextec/gen-token', method: 'post', data: { token }, silent: true })
 export const genTokenClear = () => request({ url: '/nextec/gen-token/clear', method: 'post', data: {} })
+// patch 0057: App do GitHub do gerador (o painel gera um token de 1 hora a cada geração; a chave nunca volta)
+export const genAppSet = (appId, privateKey) => request({ url: '/nextec/gen-app', method: 'post', data: { app_id: appId, private_key: privateKey }, silent: true })
+export const genAppClear = () => request({ url: '/nextec/gen-app/clear', method: 'post', data: {} })

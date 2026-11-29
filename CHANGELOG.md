@@ -4,11 +4,14 @@ Cada versão segue o padrão `maior.menor.correção`. Esta página aparece no p
 
 ## 2.12.10
 
-Gerador: o token do GitHub é trocado no próprio painel.
+Gerador: acesso ao GitHub cadastrado no próprio painel, sem token para renovar.
 
 - **Antes:** o gerador usava um token do GitHub guardado só na stack do Portainer. Quando ele vencia, a geração parava com "O token do GitHub é inválido ou expirou" e trocar exigia entrar no Portainer.
-- **Agora:** em Gerar cliente, o botão **Token do GitHub** mostra se há token cadastrado (quando, por quem e o final dele) e recebe o token novo. O painel confere no GitHub se o token tem acesso ao Actions do gerador antes de guardar, guarda criptografado no cofre (a mesma proteção das senhas dos servidores) e registra a troca em Auditoria. O token nunca aparece de novo na tela. Token recusado não substitui o que funciona.
-- **Para valer:** publique o painel e o gerador 2.4.5, que busca o token no painel a cada geração. Sem token no painel, o gerador continua usando o da stack.
+- **Agora:** em Gerar cliente, o botão **Acesso ao GitHub** abre duas opções:
+  - **App do GitHub (recomendado):** cadastre uma vez o App ID e a chave (.pem). A cada geração o painel pede ao GitHub um token novo de 1 hora. Nada vence e ninguém troca token.
+  - **Token pessoal:** para quem não puder criar o App. Ele vence e fica como reserva do App.
+- O painel confere tudo no GitHub antes de guardar, guarda criptografado no cofre (a mesma proteção das senhas dos servidores), registra em Auditoria e nunca mostra token nem chave de novo. Cadastro recusado não substitui o que funciona.
+- **Para valer:** publique o painel e o gerador 2.4.5. Sem nada cadastrado no painel, o gerador continua usando o token da stack.
 
 ## 2.12.9
 

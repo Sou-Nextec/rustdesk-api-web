@@ -506,3 +506,13 @@ Recurso (aplica depois do 0055). O gerador (rdgen) dispara os builds no GitHub A
 - Guardado em `data/nextec-settings.json` cifrado com o cofre (AES-256-GCM, mesma chave `NEXTEC_VAULT_KEY` ou `data/nextec-vault.key` das senhas dos servidores). Auditoria `gen_token_set` (com o final do token) e `gen_token_clear` em Segurança > Auditoria.
 - Rota interna `GET /api/nextec/gen/github-token` para o gerador, com as mesmas travas de `/api/nextec/gen/enroll-key` (segredo `X-Nextec-Gen-Secret` em tempo constante, recusa tráfego do túnel, limite de falhas): `200 {github_token}` ou `404 not_configured`.
 - Testes: `service/nextec_gen_token_test.go` (cifra em disco, formato, token recusado mantém o anterior, remover, repositório configurável, respostas do GitHub) e `http/controller/api/nextec_gen_token_test.go` (travas da rota interna).
+
+## Patch 0057: App do GitHub do gerador (token renovado sozinho)
+
+Recurso (aplica depois do 0056). O token pessoal vence e o GitHub não oferece API para renová-lo. Com um App do GitHub instalado só no repositório do gerador, o painel gera a cada geração um token de instalação de 1 hora; a chave do App não vence.
+
+- `POST /api/admin/nextec/gen-app` (`app_id`, `private_key` em PEM, PKCS#1 ou PKCS#8, RSA de 2048 bits ou mais, até 16 KB): assina o JWT do App (RS256, 9 minutos), descobre a instalação em `GET /repos/{repo}/installation`, pede um token limitado ao repositório do gerador e à permissão `actions: write` e confere o Actions com ele. Só então guarda. Erros explicados: ID, chave, App recusado, App não instalado, sem permissão Actions, GitHub fora.
+- Guardado cifrado no cofre (`gen_github_app_enc`); a tela recebe só App ID, instalação, data, quem cadastrou e a impressão digital da chave pública (16 hex). `POST /api/admin/nextec/gen-app/clear` remove. Auditoria `gen_app_set` e `gen_app_clear`.
+- `GET /api/nextec/gen/github-token` passa a entregar o token do App (reaproveitado até faltar 5 minutos para vencer). Se o GitHub recusar o App, vale o token pessoal do painel; sem ele, o gerador usa a variável da stack.
+- O status ganha `mode` (`app`, `token` ou vazio) e `app`.
+- Testes: `service/nextec_gen_app_test.go`, com um GitHub falso que confere a assinatura do JWT com a chave pública (token só do repositório e só Actions, cache e renovação perto de vencer, chave e token nunca em claro no disco nem no status, PKCS#8, entradas inválidas, recusas do GitHub, reserva pelo token pessoal).

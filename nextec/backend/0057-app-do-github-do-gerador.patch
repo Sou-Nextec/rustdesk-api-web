@@ -1,0 +1,749 @@
+diff --git a/http/controller/admin/nextec_gen_token.go b/http/controller/admin/nextec_gen_token.go
+index 24c922e..432f10b 100644
+--- a/http/controller/admin/nextec_gen_token.go
++++ b/http/controller/admin/nextec_gen_token.go
+@@ -2,6 +2,7 @@ package admin
+ 
+ import (
+ 	"errors"
++	"strconv"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/lejianwen/rustdesk-api/v2/http/response"
+@@ -62,3 +63,55 @@ func (n *NextecGenToken) Clear(c *gin.Context) {
+ 	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), "", "gen_token_clear", nextecIP(c), "")
+ 	response.Success(c, service.NextecGenTokenStatusGet())
+ }
++
++type nextecGenAppForm struct {
++	AppID      string `json:"app_id"`
++	PrivateKey string `json:"private_key"`
++}
++
++// AppSet POST /admin/nextec/gen-app: App do GitHub (renova o token sozinho). A chave privada nunca volta para a tela.
++func (n *NextecGenToken) AppSet(c *gin.Context) {
++	f := &nextecGenAppForm{}
++	if err := c.ShouldBindJSON(f); err != nil {
++		response.Fail(c, 101, "Pedido inválido.")
++		return
++	}
++	u := service.AllService.UserService.CurUser(c)
++	by := ""
++	if u != nil {
++		by = u.Username
++	}
++	if err := service.NextecGenAppSet(f.AppID, f.PrivateKey, by); err != nil {
++		repo := service.NextecGenRepo()
++		msg := "Não foi possível salvar o App. Tente de novo."
++		switch {
++		case errors.Is(err, service.ErrNextecGenAppID):
++			msg = "O App ID é o número que aparece no topo da página do App no GitHub (ex.: 1234567)."
++		case errors.Is(err, service.ErrNextecGenAppKey):
++			msg = "A chave privada não é válida. Envie o arquivo .pem baixado em \"Generate a private key\", inteiro."
++		case errors.Is(err, service.ErrNextecGenAppRejected):
++			msg = "O GitHub recusou o App: confira se o App ID e a chave privada são do mesmo App."
++		case errors.Is(err, service.ErrNextecGenAppNotInstalled):
++			msg = "O App ainda não está instalado no repositório " + repo + ". No App, clique em Install App e escolha só esse repositório."
++		case errors.Is(err, service.ErrNextecGenAppNoActions):
++			msg = "O App não tem a permissão Actions de leitura e escrita no repositório " + repo + ". Ajuste em Permissions e aceite a mudança na instalação."
++		case errors.Is(err, service.ErrNextecGenTokenUnreachable):
++			msg = "Não foi possível falar com o GitHub agora. Tente de novo em instantes."
++		}
++		response.Fail(c, 101, msg)
++		return
++	}
++	st := service.NextecGenTokenStatusGet()
++	service.NextecSecretAuditAdd(u, "", "gen_app_set", nextecIP(c), "App "+strconv.FormatInt(st.App.AppID, 10)+", chave "+st.App.KeyFingerprint)
++	response.Success(c, st)
++}
++
++// AppClear POST /admin/nextec/gen-app/clear
++func (n *NextecGenToken) AppClear(c *gin.Context) {
++	if err := service.NextecGenAppClear(); err != nil {
++		response.Fail(c, 101, "Não foi possível remover o App. Tente de novo.")
++		return
++	}
++	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), "", "gen_app_clear", nextecIP(c), "")
++	response.Success(c, service.NextecGenTokenStatusGet())
++}
+diff --git a/http/router/admin.go b/http/router/admin.go
+index 0c4e906..67cfc97 100644
+--- a/http/router/admin.go
++++ b/http/router/admin.go
+@@ -90,6 +90,8 @@ func NextecBind(adg *gin.RouterGroup) {
+ 	rg.GET("/gen-token", gtk.Status)
+ 	rg.POST("/gen-token", gtk.Set)
+ 	rg.POST("/gen-token/clear", gtk.Clear)
++	rg.POST("/gen-app", gtk.AppSet)
++	rg.POST("/gen-app/clear", gtk.AppClear)
+ 
+ 	dev := &admin.NextecDevices{}
+ 	rg.GET("/devices", dev.List)
+diff --git a/service/nextec_gen_app.go b/service/nextec_gen_app.go
+new file mode 100644
+index 0000000..11e887e
+--- /dev/null
++++ b/service/nextec_gen_app.go
+@@ -0,0 +1,319 @@
++package service
++
++import (
++	"bytes"
++	"crypto"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/global"
++)
++
++// App do GitHub do gerador: em vez de um token pessoal (que vence e só pode ser renovado à mão no site do GitHub), o
++// painel guarda o ID e a chave privada de um App do GitHub instalado só no repositório do gerador e, a cada geração,
++// pede ao GitHub um token de instalação que dura 1 hora. A chave do App não vence: ninguém mais troca token.
++// A chave fica cifrada no cofre (como o token pessoal) e nunca volta para a tela. Com App e token pessoal cadastrados,
++// vale o App; se o GitHub recusar o App, o token pessoal é usado como reserva.
++
++const (
++	settingGenAppEnc   = "gen_github_app_enc"
++	settingGenAppMeta  = "gen_github_app_meta"
++	nextecGenAppKeyMax = 16 * 1024
++)
++
++var (
++	ErrNextecGenAppID           = errors.New("ID do App inválido")
++	ErrNextecGenAppKey          = errors.New("chave privada do App inválida")
++	ErrNextecGenAppRejected     = errors.New("o GitHub recusou o ID ou a chave do App")
++	ErrNextecGenAppNotInstalled = errors.New("o App não está instalado no repositório do gerador")
++	ErrNextecGenAppNoActions    = errors.New("o App não tem a permissão Actions de leitura e escrita")
++
++	nextecGenAppMu    sync.Mutex
++	nextecGenAppCache struct {
++		token string
++		exp   time.Time
++	}
++	nextecGenAppNow = time.Now // trocado nos testes
++)
++
++type nextecGenAppStored struct {
++	AppID          int64  `json:"app_id"`
++	InstallationID int64  `json:"installation_id"`
++	KeyPEM         string `json:"key_pem"`
++}
++
++type nextecGenAppMeta struct {
++	AppID          int64  `json:"app_id"`
++	InstallationID int64  `json:"installation_id"`
++	SetAt          int64  `json:"set_at"`
++	SetBy          string `json:"set_by"`
++	KeyFingerprint string `json:"key_fingerprint"`
++}
++
++// NextecGenAppStatus é o que a tela mostra do App: nunca a chave, só a impressão digital da chave pública.
++type NextecGenAppStatus struct {
++	Configured     bool   `json:"configured"`
++	AppID          int64  `json:"app_id"`
++	InstallationID int64  `json:"installation_id"`
++	SetAt          int64  `json:"set_at"`
++	SetBy          string `json:"set_by"`
++	KeyFingerprint string `json:"key_fingerprint"`
++}
++
++func nextecGenAppParseKey(keyPEM string) (*rsa.PrivateKey, error) {
++	if len(keyPEM) == 0 || len(keyPEM) > nextecGenAppKeyMax {
++		return nil, ErrNextecGenAppKey
++	}
++	block, _ := pem.Decode([]byte(strings.TrimSpace(keyPEM)))
++	if block == nil {
++		return nil, ErrNextecGenAppKey
++	}
++	var key *rsa.PrivateKey
++	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
++		key = k
++	} else if k8, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
++		rk, ok := k8.(*rsa.PrivateKey)
++		if !ok {
++			return nil, ErrNextecGenAppKey
++		}
++		key = rk
++	} else {
++		return nil, ErrNextecGenAppKey
++	}
++	if key.N.BitLen() < 2048 || key.Validate() != nil {
++		return nil, ErrNextecGenAppKey
++	}
++	return key, nil
++}
++
++func nextecGenAppFingerprint(key *rsa.PrivateKey) string {
++	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
++	if err != nil {
++		return ""
++	}
++	sum := sha256.Sum256(der)
++	return hex.EncodeToString(sum[:8])
++}
++
++func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
++
++// nextecGenAppJWT assina o JWT do App (RS256, 9 minutos; o GitHub aceita até 10 e recomenda recuar o iat 60 s).
++func nextecGenAppJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error) {
++	header := b64url([]byte(`{"alg":"RS256","typ":"JWT"}`))
++	claims, _ := json.Marshal(map[string]interface{}{
++		"iat": now.Add(-60 * time.Second).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": strconv.FormatInt(appID, 10),
++	})
++	signing := header + "." + b64url(claims)
++	digest := sha256.Sum256([]byte(signing))
++	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
++	if err != nil {
++		return "", err
++	}
++	return signing + "." + b64url(sig), nil
++}
++
++func nextecGitHubCall(method, path, bearer string, body interface{}) (int, []byte, error) {
++	var rd *bytes.Reader
++	if body != nil {
++		raw, _ := json.Marshal(body)
++		rd = bytes.NewReader(raw)
++	} else {
++		rd = bytes.NewReader(nil)
++	}
++	req, err := http.NewRequest(method, nextecGitHubAPI+path, rd)
++	if err != nil {
++		return 0, nil, err
++	}
++	req.Header.Set("Authorization", "Bearer "+bearer)
++	req.Header.Set("Accept", "application/vnd.github+json")
++	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
++	if body != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	res, err := client.Do(req)
++	if err != nil {
++		return 0, nil, err
++	}
++	defer res.Body.Close()
++	buf := new(bytes.Buffer)
++	_, _ = buf.ReadFrom(io.LimitReader(res.Body, 64*1024))
++	return res.StatusCode, buf.Bytes(), nil
++}
++
++// nextecGenAppInstallation descobre a instalação do App no repositório do gerador.
++func nextecGenAppInstallation(jwt, repo string) (int64, error) {
++	code, body, err := nextecGitHubCall(http.MethodGet, "/repos/"+repo+"/installation", jwt, nil)
++	if err != nil {
++		return 0, ErrNextecGenTokenUnreachable
++	}
++	switch code {
++	case http.StatusOK:
++		var out struct {
++			ID int64 `json:"id"`
++		}
++		if json.Unmarshal(body, &out) != nil || out.ID <= 0 {
++			return 0, ErrNextecGenTokenUnreachable
++		}
++		return out.ID, nil
++	case http.StatusUnauthorized:
++		return 0, ErrNextecGenAppRejected
++	case http.StatusNotFound:
++		return 0, ErrNextecGenAppNotInstalled
++	default:
++		return 0, ErrNextecGenTokenUnreachable
++	}
++}
++
++// nextecGenAppMint pede um token de instalação limitado ao repositório do gerador e à permissão Actions.
++func nextecGenAppMint(jwt string, installationID int64, repo string) (string, time.Time, error) {
++	name := repo[strings.Index(repo, "/")+1:]
++	code, body, err := nextecGitHubCall(http.MethodPost, fmt.Sprintf("/app/installations/%d/access_tokens", installationID), jwt,
++		map[string]interface{}{"repositories": []string{name}, "permissions": map[string]string{"actions": "write"}})
++	if err != nil {
++		return "", time.Time{}, ErrNextecGenTokenUnreachable
++	}
++	switch code {
++	case http.StatusCreated:
++		var out struct {
++			Token     string    `json:"token"`
++			ExpiresAt time.Time `json:"expires_at"`
++		}
++		if json.Unmarshal(body, &out) != nil || out.Token == "" || out.ExpiresAt.IsZero() {
++			return "", time.Time{}, ErrNextecGenTokenUnreachable
++		}
++		return out.Token, out.ExpiresAt, nil
++	case http.StatusUnauthorized:
++		return "", time.Time{}, ErrNextecGenAppRejected
++	case http.StatusForbidden, http.StatusUnprocessableEntity:
++		return "", time.Time{}, ErrNextecGenAppNoActions
++	case http.StatusNotFound:
++		return "", time.Time{}, ErrNextecGenAppNotInstalled
++	default:
++		return "", time.Time{}, ErrNextecGenTokenUnreachable
++	}
++}
++
++// NextecGenAppSet confere ID e chave, descobre a instalação, gera um token de teste, confere o Actions e só então guarda.
++func NextecGenAppSet(appIDText, keyPEM, by string) error {
++	appID, err := strconv.ParseInt(strings.TrimSpace(appIDText), 10, 64)
++	if err != nil || appID <= 0 {
++		return ErrNextecGenAppID
++	}
++	key, err := nextecGenAppParseKey(keyPEM)
++	if err != nil {
++		return err
++	}
++	repo := NextecGenRepo()
++	jwt, err := nextecGenAppJWT(appID, key, nextecGenAppNow())
++	if err != nil {
++		return ErrNextecGenAppKey
++	}
++	inst, err := nextecGenAppInstallation(jwt, repo)
++	if err != nil {
++		return err
++	}
++	tok, exp, err := nextecGenAppMint(jwt, inst, repo)
++	if err != nil {
++		return err
++	}
++	if err := nextecGenTokenCheck(tok, repo); err != nil {
++		if errors.Is(err, ErrNextecGenTokenNoAccess) || errors.Is(err, ErrNextecGenTokenRejected) {
++			return ErrNextecGenAppNoActions
++		}
++		return err
++	}
++	raw, _ := json.Marshal(nextecGenAppStored{AppID: appID, InstallationID: inst, KeyPEM: strings.TrimSpace(keyPEM)})
++	enc, err := vaultEncrypt(string(raw))
++	if err != nil {
++		return err
++	}
++	meta, _ := json.Marshal(nextecGenAppMeta{AppID: appID, InstallationID: inst, SetAt: nextecGenAppNow().Unix(), SetBy: by,
++		KeyFingerprint: nextecGenAppFingerprint(key)})
++	nextecGenAppMu.Lock()
++	defer nextecGenAppMu.Unlock()
++	if err := global.NextecSettingSet(settingGenAppEnc, enc); err != nil {
++		return err
++	}
++	if err := global.NextecSettingSet(settingGenAppMeta, string(meta)); err != nil {
++		return err
++	}
++	nextecGenAppCache.token, nextecGenAppCache.exp = tok, exp
++	return nil
++}
++
++// NextecGenAppClear apaga o App: vale o token pessoal do painel ou, sem ele, o da stack.
++func NextecGenAppClear() error {
++	nextecGenAppMu.Lock()
++	defer nextecGenAppMu.Unlock()
++	nextecGenAppCache.token, nextecGenAppCache.exp = "", time.Time{}
++	if err := global.NextecSettingSet(settingGenAppEnc, ""); err != nil {
++		return err
++	}
++	return global.NextecSettingSet(settingGenAppMeta, "")
++}
++
++// NextecGenAppStatusGet descreve o App sem revelar a chave.
++func NextecGenAppStatusGet() NextecGenAppStatus {
++	nextecGenAppMu.Lock()
++	enc, raw := global.NextecSettingGet(settingGenAppEnc), global.NextecSettingGet(settingGenAppMeta)
++	nextecGenAppMu.Unlock()
++	if enc == "" {
++		return NextecGenAppStatus{}
++	}
++	var m nextecGenAppMeta
++	_ = json.Unmarshal([]byte(raw), &m)
++	return NextecGenAppStatus{Configured: true, AppID: m.AppID, InstallationID: m.InstallationID, SetAt: m.SetAt, SetBy: m.SetBy,
++		KeyFingerprint: m.KeyFingerprint}
++}
++
++// nextecGenAppToken devolve um token de instalação válido por pelo menos mais 5 minutos (do cache ou recém-gerado).
++// ("", nil) quando não há App cadastrado.
++func nextecGenAppToken() (string, error) {
++	nextecGenAppMu.Lock()
++	defer nextecGenAppMu.Unlock()
++	enc := global.NextecSettingGet(settingGenAppEnc)
++	if enc == "" {
++		return "", nil
++	}
++	now := nextecGenAppNow()
++	if nextecGenAppCache.token != "" && now.Add(5*time.Minute).Before(nextecGenAppCache.exp) {
++		return nextecGenAppCache.token, nil
++	}
++	plain, err := vaultDecrypt(enc)
++	if err != nil {
++		return "", err
++	}
++	var st nextecGenAppStored
++	if err := json.Unmarshal([]byte(plain), &st); err != nil {
++		return "", err
++	}
++	key, err := nextecGenAppParseKey(st.KeyPEM)
++	if err != nil {
++		return "", err
++	}
++	jwt, err := nextecGenAppJWT(st.AppID, key, now)
++	if err != nil {
++		return "", err
++	}
++	tok, exp, err := nextecGenAppMint(jwt, st.InstallationID, NextecGenRepo())
++	if err != nil {
++		return "", err
++	}
++	nextecGenAppCache.token, nextecGenAppCache.exp = tok, exp
++	return tok, nil
++}
+diff --git a/service/nextec_gen_app_test.go b/service/nextec_gen_app_test.go
+new file mode 100644
+index 0000000..f7f2c99
+--- /dev/null
++++ b/service/nextec_gen_app_test.go
+@@ -0,0 +1,268 @@
++package service
++
++import (
++	"crypto"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/global"
++)
++
++// GitHub falso: confere o JWT com a chave pública do App, responde instalação, token de instalação e lista de workflows.
++type fakeGitHub struct {
++	srv        *httptest.Server
++	pub        *rsa.PublicKey
++	appID      string
++	installed  bool
++	actionsOK  bool
++	mints      int32
++	lastScope  map[string]interface{}
++	expiresIn  time.Duration
++	tokenCount int32
++}
++
++func newFakeGitHub(t *testing.T, key *rsa.PrivateKey, appID string) *fakeGitHub {
++	f := &fakeGitHub{pub: &key.PublicKey, appID: appID, installed: true, actionsOK: true, expiresIn: time.Hour}
++	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
++		switch {
++		case r.Method == "GET" && r.URL.Path == "/repos/Sou-Nextec/rdgen/installation":
++			if !f.jwtOK(auth) {
++				w.WriteHeader(401)
++				return
++			}
++			if !f.installed {
++				w.WriteHeader(404)
++				return
++			}
++			fmt.Fprint(w, `{"id": 777}`)
++		case r.Method == "POST" && r.URL.Path == "/app/installations/777/access_tokens":
++			if !f.jwtOK(auth) {
++				w.WriteHeader(401)
++				return
++			}
++			if !f.actionsOK {
++				w.WriteHeader(422)
++				return
++			}
++			_ = json.NewDecoder(r.Body).Decode(&f.lastScope)
++			atomic.AddInt32(&f.mints, 1)
++			n := atomic.AddInt32(&f.tokenCount, 1)
++			w.WriteHeader(201)
++			fmt.Fprintf(w, `{"token":"ghs_%036d","expires_at":%q}`, n, nextecGenAppNow().Add(f.expiresIn).UTC().Format(time.RFC3339))
++		case r.Method == "GET" && r.URL.Path == "/repos/Sou-Nextec/rdgen/actions/workflows":
++			if strings.HasPrefix(auth, "ghs_") && f.actionsOK {
++				w.WriteHeader(200)
++				return
++			}
++			w.WriteHeader(403)
++		default:
++			w.WriteHeader(404)
++		}
++	}))
++	t.Cleanup(f.srv.Close)
++	old := nextecGitHubAPI
++	nextecGitHubAPI = f.srv.URL
++	t.Cleanup(func() { nextecGitHubAPI = old })
++	return f
++}
++
++func (f *fakeGitHub) jwtOK(tok string) bool {
++	parts := strings.Split(tok, ".")
++	if len(parts) != 3 {
++		return false
++	}
++	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
++	if err != nil {
++		return false
++	}
++	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
++	if rsa.VerifyPKCS1v15(f.pub, crypto.SHA256, digest[:], sig) != nil {
++		return false
++	}
++	raw, _ := base64.RawURLEncoding.DecodeString(parts[1])
++	var c struct {
++		Iat int64  `json:"iat"`
++		Exp int64  `json:"exp"`
++		Iss string `json:"iss"`
++	}
++	if json.Unmarshal(raw, &c) != nil || c.Iss != f.appID {
++		return false
++	}
++	now := nextecGenAppNow().Unix()
++	return c.Iat <= now && c.Exp > now && c.Exp-c.Iat <= 600
++}
++
++func appKeyPEM(t *testing.T, pkcs8 bool) (*rsa.PrivateKey, string) {
++	t.Helper()
++	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if pkcs8 {
++		der, _ := x509.MarshalPKCS8PrivateKey(key)
++		return key, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
++	}
++	return key, string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
++}
++
++func resetAppCache(t *testing.T) {
++	nextecGenAppCache.token, nextecGenAppCache.exp = "", time.Time{}
++	t.Cleanup(func() { nextecGenAppCache.token, nextecGenAppCache.exp = "", time.Time{} })
++}
++
++// Regressão: com o App cadastrado, o gerador recebe um token de 1 hora gerado na hora; ninguém troca token à mão.
++func TestGenAppMintsShortLivedTokenAndRenewsAlone(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	resetAppCache(t)
++	key, keyPEM := appKeyPEM(t, false)
++	gh := newFakeGitHub(t, key, "123456")
++	nextecGenTokenCheck = func(token, repo string) error { return nil }
++
++	if err := NextecGenAppSet(" 123456 ", keyPEM, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	if gh.lastScope == nil || fmt.Sprint(gh.lastScope["repositories"]) != "[rdgen]" || fmt.Sprint(gh.lastScope["permissions"]) != "map[actions:write]" {
++		t.Fatalf("o token pedido precisa ser só do repositório do gerador e só Actions: %v", gh.lastScope)
++	}
++	tok1, err := NextecGenToken()
++	if err != nil || !strings.HasPrefix(tok1, "ghs_") {
++		t.Fatalf("token do App: %q %v", tok1, err)
++	}
++	tok2, _ := NextecGenToken()
++	if tok2 != tok1 || atomic.LoadInt32(&gh.mints) != 1 {
++		t.Fatalf("token ainda válido vem do cache: %q %q mints=%d", tok1, tok2, gh.mints)
++	}
++	// 56 minutos depois (faltam menos de 5 para vencer): pede outro sozinho.
++	base := time.Now()
++	nextecGenAppNow = func() time.Time { return base.Add(56 * time.Minute) }
++	t.Cleanup(func() { nextecGenAppNow = time.Now })
++	tok3, err := NextecGenToken()
++	if err != nil || tok3 == tok1 || atomic.LoadInt32(&gh.mints) != 2 {
++		t.Fatalf("token perto de vencer é renovado: %q %v mints=%d", tok3, err, gh.mints)
++	}
++	st := NextecGenTokenStatusGet()
++	if st.Mode != "app" || !st.App.Configured || st.App.AppID != 123456 || st.App.InstallationID != 777 || len(st.App.KeyFingerprint) != 16 || st.App.SetBy != "admin" {
++		t.Fatalf("status: %#v", st)
++	}
++	raw, _ := os.ReadFile(global.NextecSettingsFile)
++	if strings.Contains(string(raw), "PRIVATE KEY") || strings.Contains(string(raw), tok1) {
++		t.Fatal("chave privada e token não podem ficar em claro no disco")
++	}
++	if b, _ := json.Marshal(st); strings.Contains(string(b), "PRIVATE") || strings.Contains(string(b), "ghs_") {
++		t.Fatal("o status não pode trazer chave nem token")
++	}
++}
++
++func TestGenAppAcceptsPKCS8AndRejectsBadInput(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	resetAppCache(t)
++	key, keyPEM := appKeyPEM(t, true)
++	newFakeGitHub(t, key, "42")
++	nextecGenTokenCheck = func(string, string) error { return nil }
++	if err := NextecGenAppSet("42", keyPEM, "admin"); err != nil {
++		t.Fatalf("chave PKCS#8: %v", err)
++	}
++	for _, id := range []string{"", "abc", "-1", "0", "12x"} {
++		if err := NextecGenAppSet(id, keyPEM, "admin"); err != ErrNextecGenAppID {
++			t.Fatalf("ID %q: %v", id, err)
++		}
++	}
++	small, _ := rsa.GenerateKey(rand.Reader, 1024)
++	smallPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(small)}))
++	for _, k := range []string{"", "não é chave", "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----", smallPEM, strings.Repeat("x", 20000)} {
++		if err := NextecGenAppSet("42", k, "admin"); err != ErrNextecGenAppKey {
++			t.Fatalf("chave inválida aceita: %v", err)
++		}
++	}
++}
++
++func TestGenAppExplainsGitHubRefusals(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	resetAppCache(t)
++	key, keyPEM := appKeyPEM(t, false)
++	gh := newFakeGitHub(t, key, "99")
++	nextecGenTokenCheck = func(string, string) error { return nil }
++	_, otherPEM := appKeyPEM(t, false)
++	if err := NextecGenAppSet("99", otherPEM, "admin"); err != ErrNextecGenAppRejected {
++		t.Fatalf("chave de outro App: %v", err)
++	}
++	if err := NextecGenAppSet("98", keyPEM, "admin"); err != ErrNextecGenAppRejected {
++		t.Fatalf("ID de outro App: %v", err)
++	}
++	gh.installed = false
++	if err := NextecGenAppSet("99", keyPEM, "admin"); err != ErrNextecGenAppNotInstalled {
++		t.Fatalf("App não instalado: %v", err)
++	}
++	gh.installed, gh.actionsOK = true, false
++	if err := NextecGenAppSet("99", keyPEM, "admin"); err != ErrNextecGenAppNoActions {
++		t.Fatalf("App sem Actions: %v", err)
++	}
++	if NextecGenAppStatusGet().Configured {
++		t.Fatal("nada é guardado quando a conferência falha")
++	}
++}
++
++// Se o GitHub passar a recusar o App, o token pessoal do painel segura as gerações; remover o App volta a ele.
++func TestGenAppFallsBackToPersonalToken(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	resetAppCache(t)
++	key, keyPEM := appKeyPEM(t, false)
++	gh := newFakeGitHub(t, key, "7")
++	nextecGenTokenCheck = func(string, string) error { return nil }
++	if err := NextecGenTokenSet(tokenTeste, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	if err := NextecGenAppSet("7", keyPEM, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	if st := NextecGenTokenStatusGet(); st.Mode != "app" || !st.Configured {
++		t.Fatalf("App vale mais que o token: %#v", st)
++	}
++	resetAppCache(t)
++	gh.actionsOK = false // GitHub recusa gerar token do App
++	if tok, err := NextecGenToken(); err != nil || tok != tokenTeste {
++		t.Fatalf("reserva: %q %v", tok, err)
++	}
++	if err := NextecGenAppClear(); err != nil {
++		t.Fatal(err)
++	}
++	if st := NextecGenTokenStatusGet(); st.Mode != "token" || st.App.Configured {
++		t.Fatalf("depois de remover o App: %#v", st)
++	}
++	if err := NextecGenTokenClear(); err != nil {
++		t.Fatal(err)
++	}
++	if st := NextecGenTokenStatusGet(); st.Mode != "" {
++		t.Fatalf("sem nada no painel o gerador usa a stack: %#v", st)
++	}
++}
++
++func TestGenAppErrorWithoutPersonalTokenIsReported(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	resetAppCache(t)
++	key, keyPEM := appKeyPEM(t, false)
++	gh := newFakeGitHub(t, key, "8")
++	nextecGenTokenCheck = func(string, string) error { return nil }
++	if err := NextecGenAppSet("8", keyPEM, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	resetAppCache(t)
++	gh.actionsOK = false
++	if tok, err := NextecGenToken(); tok != "" || err == nil {
++		t.Fatalf("sem reserva, o erro chega ao gerador (que usa a stack): %q %v", tok, err)
++	}
++}
+diff --git a/service/nextec_gen_token.go b/service/nextec_gen_token.go
+index 301c575..695b041 100644
+--- a/service/nextec_gen_token.go
++++ b/service/nextec_gen_token.go
+@@ -40,12 +40,15 @@ var (
+ )
+ 
+ // NextecGenTokenStatus é o que a tela mostra: nunca o token, só se existe, quando, quem e o final dele.
++// Mode diz o que o gerador usa agora: "app" (App do GitHub), "token" (token pessoal) ou "" (variável da stack).
+ type NextecGenTokenStatus struct {
+-	Configured bool   `json:"configured"`
+-	SetAt      int64  `json:"set_at"`
+-	SetBy      string `json:"set_by"`
+-	Last4      string `json:"last4"`
+-	Repo       string `json:"repo"`
++	Configured bool               `json:"configured"`
++	SetAt      int64              `json:"set_at"`
++	SetBy      string             `json:"set_by"`
++	Last4      string             `json:"last4"`
++	Repo       string             `json:"repo"`
++	Mode       string             `json:"mode"`
++	App        NextecGenAppStatus `json:"app"`
+ }
+ 
+ type nextecGenTokenMeta struct {
+@@ -126,7 +129,10 @@ func NextecGenTokenClear() error {
+ 
+ // NextecGenTokenStatusGet descreve o token guardado sem revelá-lo.
+ func NextecGenTokenStatusGet() NextecGenTokenStatus {
+-	st := NextecGenTokenStatus{Repo: NextecGenRepo()}
++	st := NextecGenTokenStatus{Repo: NextecGenRepo(), App: NextecGenAppStatusGet()}
++	if st.App.Configured {
++		st.Mode = "app"
++	}
+ 	nextecGenTokenMu.Lock()
+ 	enc, raw := global.NextecSettingGet(settingGenTokenEnc), global.NextecSettingGet(settingGenTokenMeta)
+ 	nextecGenTokenMu.Unlock()
+@@ -136,11 +142,30 @@ func NextecGenTokenStatusGet() NextecGenTokenStatus {
+ 	var m nextecGenTokenMeta
+ 	_ = json.Unmarshal([]byte(raw), &m)
+ 	st.Configured, st.SetAt, st.SetBy, st.Last4 = true, m.SetAt, m.SetBy, m.Last4
++	if st.Mode == "" {
++		st.Mode = "token"
++	}
+ 	return st
+ }
+ 
+-// NextecGenToken devolve o token em claro para o gerador. Vazio quando não há token no painel.
++// NextecGenToken devolve o token em claro para o gerador: o do App do GitHub (renovado sozinho) quando cadastrado, senão
++// o token pessoal. Vazio quando não há nenhum no painel. Se o GitHub recusar o App, o token pessoal é a reserva.
+ func NextecGenToken() (string, error) {
++	tok, appErr := nextecGenAppToken()
++	if tok != "" {
++		return tok, nil
++	}
++	if appErr != nil && Logger != nil {
++		Logger.Warnf("nextec: App do GitHub do gerador não gerou token (%v); usando o token pessoal, se houver", appErr)
++	}
++	pat, err := nextecGenPersonalToken()
++	if pat == "" && err == nil && appErr != nil {
++		return "", appErr
++	}
++	return pat, err
++}
++
++func nextecGenPersonalToken() (string, error) {
+ 	nextecGenTokenMu.Lock()
+ 	enc := global.NextecSettingGet(settingGenTokenEnc)
+ 	nextecGenTokenMu.Unlock()
