@@ -1,0 +1,192 @@
+diff --git a/service/nextec_gen_token.go b/service/nextec_gen_token.go
+index 695b041..aca29b0 100644
+--- a/service/nextec_gen_token.go
++++ b/service/nextec_gen_token.go
+@@ -32,6 +32,7 @@ var (
+ 	nextecGenRepoRe     = regexp.MustCompile(`^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$`)
+ 	nextecGenTokenMu    sync.Mutex
+ 	nextecGitHubAPI     = "https://api.github.com" // trocado só nos testes
++	nextecGenWorkflowRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}\.ya?ml$`)
+ 
+ 	ErrNextecGenTokenFormat      = errors.New("formato de token do GitHub inválido")
+ 	ErrNextecGenTokenRejected    = errors.New("o GitHub recusou o token")
+@@ -65,30 +66,50 @@ func NextecGenRepo() string {
+ 	return nextecGenRepoPadrao
+ }
+ 
+-// nextecGenTokenCheck confere no GitHub se o token lê o Actions do repositório do gerador. Variável para os testes.
++// nextecGenTokenCheck confere no GitHub se o token lê o Actions do repositório do gerador E pode iniciar workflows
++// (escrita). Listar workflows exige só leitura; iniciar um build exige escrita, então um token só de leitura seria
++// aceito e quebraria as gerações (revisão do PR #137). Variável para os testes.
+ var nextecGenTokenCheck = func(token, repo string) error {
+-	client := &http.Client{
+-		Timeout:       10 * time.Second,
+-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+-	}
+-	req, err := http.NewRequest(http.MethodGet, nextecGitHubAPI+"/repos/"+repo+"/actions/workflows?per_page=1", nil)
++	code, _, err := nextecGitHubCall(http.MethodGet, "/repos/"+repo+"/actions/workflows?per_page=1", token, nil)
+ 	if err != nil {
+ 		return ErrNextecGenTokenUnreachable
+ 	}
+-	req.Header.Set("Authorization", "Bearer "+token)
+-	req.Header.Set("Accept", "application/vnd.github+json")
+-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+-	res, err := client.Do(req)
++	switch code {
++	case http.StatusOK:
++	case http.StatusUnauthorized:
++		return ErrNextecGenTokenRejected
++	case http.StatusForbidden, http.StatusNotFound:
++		return ErrNextecGenTokenNoAccess
++	default:
++		return ErrNextecGenTokenUnreachable
++	}
++	return nextecGenTokenCanDispatch(token, repo)
++}
++
++// nextecGenWorkflow é o workflow usado na prova de escrita (NX_RDGEN_WORKFLOW, padrão generator-windows.yml).
++func nextecGenWorkflow() string {
++	if v := strings.TrimSpace(os.Getenv("NX_RDGEN_WORKFLOW")); nextecGenWorkflowRe.MatchString(v) {
++		return v
++	}
++	return "generator-windows.yml"
++}
++
++// nextecGenRefInvalida nunca existe: ".." é proibido em nome de branch. O GitHub confere a permissão antes do ref,
++// então a prova nunca inicia um build: com escrita responde 422 (ref inválido); sem escrita, 403 ou 404.
++const nextecGenRefInvalida = "nextec..prova-de-permissao"
++
++func nextecGenTokenCanDispatch(token, repo string) error {
++	code, _, err := nextecGitHubCall(http.MethodPost, "/repos/"+repo+"/actions/workflows/"+nextecGenWorkflow()+"/dispatches", token,
++		map[string]string{"ref": nextecGenRefInvalida})
+ 	if err != nil {
+ 		return ErrNextecGenTokenUnreachable
+ 	}
+-	defer res.Body.Close()
+-	switch {
+-	case res.StatusCode == http.StatusOK:
++	switch code {
++	case http.StatusUnprocessableEntity, http.StatusNoContent:
+ 		return nil
+-	case res.StatusCode == http.StatusUnauthorized:
++	case http.StatusUnauthorized:
+ 		return ErrNextecGenTokenRejected
+-	case res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusNotFound:
++	case http.StatusForbidden, http.StatusNotFound:
+ 		return ErrNextecGenTokenNoAccess
+ 	default:
+ 		return ErrNextecGenTokenUnreachable
+diff --git a/service/nextec_gen_token_test.go b/service/nextec_gen_token_test.go
+index dfecc98..e44bc85 100644
+--- a/service/nextec_gen_token_test.go
++++ b/service/nextec_gen_token_test.go
+@@ -3,6 +3,7 @@ package service
+ import (
+ 	"bytes"
+ 	"encoding/base64"
++	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"os"
+@@ -16,6 +17,9 @@ import (
+ const tokenTeste = "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRS"
+ 
+ // Ambiente isolado: pasta de dados temporária (configurações), chave do cofre de teste e verificador do GitHub falso.
++// nextecGenTokenCheckReal guarda a conferência de verdade antes de genTokenEnv trocá-la por uma falsa.
++var nextecGenTokenCheckReal = nextecGenTokenCheck
++
+ func genTokenEnv(t *testing.T, check func(token, repo string) error) *[]string {
+ 	t.Helper()
+ 	wd, _ := os.Getwd()
+@@ -126,29 +130,72 @@ func TestGenRepoConfigurable(t *testing.T) {
+ 	}
+ }
+ 
+-func TestGenTokenCheckMapsGitHubAnswers(t *testing.T) {
+-	cases := map[int]error{200: nil, 401: ErrNextecGenTokenRejected, 403: ErrNextecGenTokenNoAccess, 404: ErrNextecGenTokenNoAccess,
+-		500: ErrNextecGenTokenUnreachable, 302: ErrNextecGenTokenUnreachable}
+-	for status, want := range cases {
+-		var gotAuth, gotPath string
+-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-			gotAuth, gotPath = r.Header.Get("Authorization"), r.URL.Path
+-			if status == 302 {
++// GitHub falso para a conferência: leitura (lista de workflows) e escrita (disparo com ref inválido).
++func checkServer(t *testing.T, readStatus, dispatchStatus int) *[]string {
++	t.Helper()
++	pedidos := &[]string{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+tokenTeste {
++			w.WriteHeader(401)
++			return
++		}
++		*pedidos = append(*pedidos, r.Method+" "+r.URL.Path)
++		switch {
++		case r.Method == "GET" && r.URL.Path == "/repos/Sou-Nextec/rdgen/actions/workflows":
++			if readStatus == 302 {
+ 				http.Redirect(w, r, "https://exemplo.invalid/", http.StatusFound) // redirecionamento não é seguido
+ 				return
+ 			}
+-			w.WriteHeader(status)
+-		}))
+-		old := nextecGitHubAPI
+-		nextecGitHubAPI = srv.URL
+-		err := nextecGenTokenCheck(tokenTeste, "Sou-Nextec/rdgen")
+-		nextecGitHubAPI = old
+-		srv.Close()
+-		if err != want {
+-			t.Fatalf("HTTP %d: %v, esperado %v", status, err, want)
++			w.WriteHeader(readStatus)
++		case r.Method == "POST" && r.URL.Path == "/repos/Sou-Nextec/rdgen/actions/workflows/generator-windows.yml/dispatches":
++			var body map[string]string
++			_ = json.NewDecoder(r.Body).Decode(&body)
++			if body["ref"] != nextecGenRefInvalida || !strings.Contains(body["ref"], "..") {
++				t.Errorf("a prova de escrita precisa usar um ref que nunca existe: %v", body)
++			}
++			w.WriteHeader(dispatchStatus)
++		default:
++			w.WriteHeader(404)
+ 		}
+-		if gotAuth != "Bearer "+tokenTeste || gotPath != "/repos/Sou-Nextec/rdgen/actions/workflows" {
+-			t.Fatalf("pedido ao GitHub: %q %q", gotAuth, gotPath)
++	}))
++	old := nextecGitHubAPI
++	nextecGitHubAPI = srv.URL
++	t.Cleanup(func() { nextecGitHubAPI = old; srv.Close() })
++	return pedidos
++}
++
++func TestGenTokenCheckMapsGitHubAnswers(t *testing.T) {
++	cases := []struct {
++		read, dispatch int
++		want           error
++	}{
++		{200, 422, nil}, {401, 422, ErrNextecGenTokenRejected}, {403, 422, ErrNextecGenTokenNoAccess},
++		{404, 422, ErrNextecGenTokenNoAccess}, {500, 422, ErrNextecGenTokenUnreachable}, {302, 422, ErrNextecGenTokenUnreachable},
++		{200, 403, ErrNextecGenTokenNoAccess}, {200, 404, ErrNextecGenTokenNoAccess}, {200, 500, ErrNextecGenTokenUnreachable},
++	}
++	for _, c := range cases {
++		checkServer(t, c.read, c.dispatch)
++		if err := nextecGenTokenCheck(tokenTeste, "Sou-Nextec/rdgen"); err != c.want {
++			t.Fatalf("leitura %d, escrita %d: %v, esperado %v", c.read, c.dispatch, err, c.want)
+ 		}
+ 	}
+ }
++
++// Regressão (revisão do PR #137): token só com Actions de leitura lista os workflows mas não inicia builds. Ele não pode
++// ser aceito nem substituir o token que funciona.
++func TestGenTokenReadOnlyIsRefusedAndKeepsPrevious(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	if err := NextecGenTokenSet(tokenTeste, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	nextecGenTokenCheck = func(token, repo string) error {
++		checkServer(t, 200, 403)
++		return nextecGenTokenCheckReal(token, repo)
++	}
++	if err := NextecGenTokenSet(tokenTeste, "admin"); err != ErrNextecGenTokenNoAccess {
++		t.Fatalf("token só de leitura: %v", err)
++	}
++	if got, _ := NextecGenToken(); got != tokenTeste {
++		t.Fatal("o token anterior continua valendo")
++	}
++}

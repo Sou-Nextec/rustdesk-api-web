@@ -516,3 +516,7 @@ Recurso (aplica depois do 0056). O token pessoal vence e o GitHub não oferece A
 - `GET /api/nextec/gen/github-token` passa a entregar o token do App (reaproveitado até faltar 5 minutos para vencer). Se o GitHub recusar o App, vale o token pessoal do painel; sem ele, o gerador usa a variável da stack.
 - O status ganha `mode` (`app`, `token` ou vazio) e `app`.
 - Testes: `service/nextec_gen_app_test.go`, com um GitHub falso que confere a assinatura do JWT com a chave pública (token só do repositório e só Actions, cache e renovação perto de vencer, chave e token nunca em claro no disco nem no status, PKCS#8, entradas inválidas, recusas do GitHub, reserva pelo token pessoal).
+
+## Patch 0058: token e App precisam poder iniciar o build
+
+Correção de revisão (P2, PR #137; aplica depois do 0057). A conferência só listava os workflows, o que exige leitura. Um token com Actions só de leitura era aceito e substituía o que funcionava, mas não iniciava builds. Agora, depois da leitura, o painel prova a escrita pedindo um disparo do workflow do gerador (`NX_RDGEN_WORKFLOW`, padrão `generator-windows.yml`) com o ref `nextec..prova-de-permissao`, que nunca existe (`..` é proibido em nome de branch): o GitHub confere a permissão antes do ref, então nenhum build é iniciado. 422 (ref inválido) prova a escrita; 403 ou 404 recusa o cadastro e mantém o anterior. Vale para o token pessoal e para o token do App. Teste: `TestGenTokenReadOnlyIsRefusedAndKeepsPrevious` (falha sem a prova de escrita) e a tabela de `TestGenTokenCheckMapsGitHubAnswers`.
