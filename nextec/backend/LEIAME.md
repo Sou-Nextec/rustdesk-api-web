@@ -496,3 +496,13 @@ Correção (aplica depois do 0054). A troca agendada do cofre acontecia mesmo co
   - `NEXTEC_ROTATION_DEFER_GRACE_MINUTES`: folga depois do fim da conexão, 0 a 120, padrão 15 (0 desliga o adiamento).
   - `NEXTEC_ROTATION_DEFER_MAX_HOURS`: atraso máximo da troca, 1 a 24, padrão 12.
 - Testes: `service/nextec_rotation_defer_test.go` (`TestRotationDeferredWhileTechnicianConnected` e `TestLegacyAgentRotationAlsoDeferred` falham no código antigo; demais cobrem folga, heartbeat parado, Trocar agora, teto e configuração).
+
+## Patch 0056: token do GitHub do gerador trocado no painel
+
+Recurso (aplica depois do 0055). O gerador (rdgen) dispara os builds no GitHub Actions com um token do GitHub que só existia na variável da stack (`GERADOR_GH_TOKEN`). Token vencido parava o gerador ("O token do GitHub é inválido ou expirou") e trocar exigia entrar no Portainer.
+
+- Tela Gerador > **Token do GitHub** (somente admin): mostra se há token, quando, quem cadastrou e os 4 últimos caracteres. O token nunca volta para a tela.
+- `POST /api/admin/nextec/gen-token` confere o formato (`github_pat_` ou `ghp_`), testa no GitHub se o token lê o Actions do repositório do gerador (`NX_RDGEN_REPO`, padrão `Sou-Nextec/rdgen`; sem seguir redirecionamento, 10 s) e só então guarda. Token recusado não substitui o que funciona. `POST /api/admin/nextec/gen-token/clear` apaga e o gerador volta à variável da stack. `GET /api/admin/nextec/gen-token` devolve o status.
+- Guardado em `data/nextec-settings.json` cifrado com o cofre (AES-256-GCM, mesma chave `NEXTEC_VAULT_KEY` ou `data/nextec-vault.key` das senhas dos servidores). Auditoria `gen_token_set` (com o final do token) e `gen_token_clear` em Segurança > Auditoria.
+- Rota interna `GET /api/nextec/gen/github-token` para o gerador, com as mesmas travas de `/api/nextec/gen/enroll-key` (segredo `X-Nextec-Gen-Secret` em tempo constante, recusa tráfego do túnel, limite de falhas): `200 {github_token}` ou `404 not_configured`.
+- Testes: `service/nextec_gen_token_test.go` (cifra em disco, formato, token recusado mantém o anterior, remover, repositório configurável, respostas do GitHub) e `http/controller/api/nextec_gen_token_test.go` (travas da rota interna).
