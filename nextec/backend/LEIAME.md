@@ -496,3 +496,31 @@ Correção (aplica depois do 0054). A troca agendada do cofre acontecia mesmo co
   - `NEXTEC_ROTATION_DEFER_GRACE_MINUTES`: folga depois do fim da conexão, 0 a 120, padrão 15 (0 desliga o adiamento).
   - `NEXTEC_ROTATION_DEFER_MAX_HOURS`: atraso máximo da troca, 1 a 24, padrão 12.
 - Testes: `service/nextec_rotation_defer_test.go` (`TestRotationDeferredWhileTechnicianConnected` e `TestLegacyAgentRotationAlsoDeferred` falham no código antigo; demais cobrem folga, heartbeat parado, Trocar agora, teto e configuração).
+
+## Patch 0056: token do GitHub do gerador trocado no painel
+
+Recurso (aplica depois do 0055). O gerador (rdgen) dispara os builds no GitHub Actions com um token do GitHub que só existia na variável da stack (`GERADOR_GH_TOKEN`). Token vencido parava o gerador ("O token do GitHub é inválido ou expirou") e trocar exigia entrar no Portainer.
+
+- Tela Gerador > **Token do GitHub** (somente admin): mostra se há token, quando, quem cadastrou e os 4 últimos caracteres. O token nunca volta para a tela.
+- `POST /api/admin/nextec/gen-token` confere o formato (`github_pat_` ou `ghp_`), testa no GitHub se o token lê o Actions do repositório do gerador (`NX_RDGEN_REPO`, padrão `Sou-Nextec/rdgen`; sem seguir redirecionamento, 10 s) e só então guarda. Token recusado não substitui o que funciona. `POST /api/admin/nextec/gen-token/clear` apaga e o gerador volta à variável da stack. `GET /api/admin/nextec/gen-token` devolve o status.
+- Guardado em `data/nextec-settings.json` cifrado com o cofre (AES-256-GCM, mesma chave `NEXTEC_VAULT_KEY` ou `data/nextec-vault.key` das senhas dos servidores). Auditoria `gen_token_set` (com o final do token) e `gen_token_clear` em Segurança > Auditoria.
+- Rota interna `GET /api/nextec/gen/github-token` para o gerador, com as mesmas travas de `/api/nextec/gen/enroll-key` (segredo `X-Nextec-Gen-Secret` em tempo constante, recusa tráfego do túnel, limite de falhas): `200 {github_token}` ou `404 not_configured`.
+- Testes: `service/nextec_gen_token_test.go` (cifra em disco, formato, token recusado mantém o anterior, remover, repositório configurável, respostas do GitHub) e `http/controller/api/nextec_gen_token_test.go` (travas da rota interna).
+
+## Patch 0057: App do GitHub do gerador (token renovado sozinho)
+
+Recurso (aplica depois do 0056). O token pessoal vence e o GitHub não oferece API para renová-lo. Com um App do GitHub instalado só no repositório do gerador, o painel gera a cada geração um token de instalação de 1 hora; a chave do App não vence.
+
+- `POST /api/admin/nextec/gen-app` (`app_id`, `private_key` em PEM, PKCS#1 ou PKCS#8, RSA de 2048 bits ou mais, até 16 KB): assina o JWT do App (RS256, 9 minutos), descobre a instalação em `GET /repos/{repo}/installation`, pede um token limitado ao repositório do gerador e à permissão `actions: write` e confere o Actions com ele. Só então guarda. Erros explicados: ID, chave, App recusado, App não instalado, sem permissão Actions, GitHub fora.
+- Guardado cifrado no cofre (`gen_github_app_enc`); a tela recebe só App ID, instalação, data, quem cadastrou e a impressão digital da chave pública (16 hex). `POST /api/admin/nextec/gen-app/clear` remove. Auditoria `gen_app_set` e `gen_app_clear`.
+- `GET /api/nextec/gen/github-token` passa a entregar o token do App (reaproveitado até faltar 5 minutos para vencer). Se o GitHub recusar o App, vale o token pessoal do painel; sem ele, o gerador usa a variável da stack.
+- O status ganha `mode` (`app`, `token` ou vazio) e `app`.
+- Testes: `service/nextec_gen_app_test.go`, com um GitHub falso que confere a assinatura do JWT com a chave pública (token só do repositório e só Actions, cache e renovação perto de vencer, chave e token nunca em claro no disco nem no status, PKCS#8, entradas inválidas, recusas do GitHub, reserva pelo token pessoal).
+
+## Patch 0058: token e App precisam poder iniciar o build
+
+Correção de revisão (P2, PR #137; aplica depois do 0057). A conferência só listava os workflows, o que exige leitura. Um token com Actions só de leitura era aceito e substituía o que funcionava, mas não iniciava builds. Agora, depois da leitura, o painel prova a escrita pedindo um disparo do workflow do gerador (`NX_RDGEN_WORKFLOW`, padrão `generator-windows.yml`) com o ref `nextec..prova-de-permissao`, que nunca existe (`..` é proibido em nome de branch): o GitHub confere a permissão antes do ref, então nenhum build é iniciado. 422 (ref inválido) prova a escrita; 403 ou 404 recusa o cadastro e mantém o anterior. Vale para o token pessoal e para o token do App. Teste: `TestGenTokenReadOnlyIsRefusedAndKeepsPrevious` (falha sem a prova de escrita) e a tabela de `TestGenTokenCheckMapsGitHubAnswers`.
+
+## Patch 0059: token recusado pelo GitHub é renovado na hora
+
+Correção de revisão (P2, PR #137; aplica depois do 0058). O token do App em cache valia até faltarem 5 minutos para vencer; se fosse revogado (App removido ou reinstalado), as gerações paravam por até 55 minutos, mesmo com token pessoal de reserva. Agora `GET /api/nextec/gen/github-token?refresh=1` (mesmas travas da rota) descarta o cache do App e devolve um token recém-gerado ou, se o App não emitir mais, a reserva (`NextecGenTokenRefresh`). O gerador 2.4.5 chama essa rota uma única vez quando o GitHub responde 401 ao disparo e repete o disparo com o token novo; se o painel devolver o mesmo token, usa o da stack. Prazos: o painel espera o GitHub até 10 s por chamada; o gerador espera o painel até 15 s. Testes: `TestGenTokenRefreshSkipsRevokedCachedAppToken` e a renovação em `TestGenGitHubTokenRoute`.

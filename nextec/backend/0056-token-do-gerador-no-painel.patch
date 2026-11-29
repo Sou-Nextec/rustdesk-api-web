@@ -1,0 +1,574 @@
+diff --git a/http/controller/admin/nextec_gen_token.go b/http/controller/admin/nextec_gen_token.go
+new file mode 100644
+index 0000000..24c922e
+--- /dev/null
++++ b/http/controller/admin/nextec_gen_token.go
+@@ -0,0 +1,64 @@
++package admin
++
++import (
++	"errors"
++
++	"github.com/gin-gonic/gin"
++	"github.com/lejianwen/rustdesk-api/v2/http/response"
++	"github.com/lejianwen/rustdesk-api/v2/service"
++)
++
++// NextecGenToken: token do GitHub do gerador, trocado pela tela Gerador (somente admin). O token nunca volta para a
++// tela: a resposta traz só se existe, quando, quem e os 4 últimos caracteres. Erros usam o código 101 do envelope.
++type NextecGenToken struct{}
++
++type nextecGenTokenForm struct {
++	Token string `json:"token"`
++}
++
++// Status GET /admin/nextec/gen-token
++func (n *NextecGenToken) Status(c *gin.Context) {
++	response.Success(c, service.NextecGenTokenStatusGet())
++}
++
++// Set POST /admin/nextec/gen-token
++func (n *NextecGenToken) Set(c *gin.Context) {
++	f := &nextecGenTokenForm{}
++	if err := c.ShouldBindJSON(f); err != nil {
++		response.Fail(c, 101, "Pedido inválido.")
++		return
++	}
++	u := service.AllService.UserService.CurUser(c)
++	by := ""
++	if u != nil {
++		by = u.Username
++	}
++	if err := service.NextecGenTokenSet(f.Token, by); err != nil {
++		msg := "Não foi possível salvar o token. Tente de novo."
++		switch {
++		case errors.Is(err, service.ErrNextecGenTokenFormat):
++			msg = "Isso não parece um token do GitHub. Ele começa com github_pat_ (recomendado) ou ghp_."
++		case errors.Is(err, service.ErrNextecGenTokenRejected):
++			msg = "O GitHub recusou o token: ele está errado, expirou ou foi revogado."
++		case errors.Is(err, service.ErrNextecGenTokenNoAccess):
++			msg = "O token não tem acesso ao Actions do repositório " + service.NextecGenRepo() + ". Dê a ele acesso ao repositório e a permissão Actions (leitura e escrita)."
++		case errors.Is(err, service.ErrNextecGenTokenUnreachable):
++			msg = "Não foi possível falar com o GitHub agora para conferir o token. Tente de novo em instantes."
++		}
++		response.Fail(c, 101, msg)
++		return
++	}
++	st := service.NextecGenTokenStatusGet()
++	service.NextecSecretAuditAdd(u, "", "gen_token_set", nextecIP(c), "token do gerador terminado em "+st.Last4)
++	response.Success(c, st)
++}
++
++// Clear POST /admin/nextec/gen-token/clear
++func (n *NextecGenToken) Clear(c *gin.Context) {
++	if err := service.NextecGenTokenClear(); err != nil {
++		response.Fail(c, 101, "Não foi possível remover o token. Tente de novo.")
++		return
++	}
++	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), "", "gen_token_clear", nextecIP(c), "")
++	response.Success(c, service.NextecGenTokenStatusGet())
++}
+diff --git a/http/controller/api/nextec_gen_token_test.go b/http/controller/api/nextec_gen_token_test.go
+new file mode 100644
+index 0000000..eaf0e4c
+--- /dev/null
++++ b/http/controller/api/nextec_gen_token_test.go
+@@ -0,0 +1,78 @@
++package api
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"net/http/httptest"
++	"os"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/lejianwen/rustdesk-api/v2/global"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"github.com/lejianwen/rustdesk-api/v2/service"
++	"gorm.io/driver/sqlite"
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++)
++
++// A rota interna do token segue as mesmas travas da chave de inscrição e só entrega o que está no cofre.
++func TestGenGitHubTokenRoute(t *testing.T) {
++	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := db.AutoMigrate(&model.NextecSecretAudit{}); err != nil {
++		t.Fatal(err)
++	}
++	oldDB, oldService := service.DB, service.AllService
++	service.DB, service.AllService = db, &service.Service{}
++	t.Setenv("NEXTEC_VAULT_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x53}, 32)))
++	wd, _ := os.Getwd()
++	if err := os.Chdir(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.Chdir(wd); service.DB, service.AllService = oldDB, oldService })
++
++	r := gin.New()
++	r.GET("/tok", (&NextecAgent{}).GenGitHubToken)
++	call := func(headers map[string]string) (int, map[string]interface{}) {
++		req := httptest.NewRequest("GET", "/tok", nil)
++		req.RemoteAddr = "172.20.0.7:1234"
++		for k, v := range headers {
++			req.Header.Set(k, v)
++		}
++		w := httptest.NewRecorder()
++		r.ServeHTTP(w, req)
++		out := map[string]interface{}{}
++		_ = json.Unmarshal(w.Body.Bytes(), &out)
++		if w.Header().Get("Cache-Control") != "no-store" {
++			t.Fatalf("resposta sem no-store")
++		}
++		return w.Code, out
++	}
++	const sec = "segredo-compartilhado-de-teste-token"
++	t.Setenv(genSecretEnv, sec)
++	if code, out := call(map[string]string{"X-Nextec-Gen-Secret": "errado"}); code != 401 || out["github_token"] != nil {
++		t.Fatalf("segredo errado: %d %v", code, out)
++	}
++	if code, out := call(map[string]string{"X-Nextec-Gen-Secret": sec, "CF-Connecting-IP": "203.0.113.1"}); code != 403 || out["github_token"] != nil {
++		t.Fatalf("túnel: %d %v", code, out)
++	}
++	if code, out := call(map[string]string{"X-Nextec-Gen-Secret": sec}); code != 404 || out["error"] != "not_configured" {
++		t.Fatalf("sem token no painel: %d %v", code, out)
++	}
++	// Grava direto o cifrado (o caminho de gravação, com a conferência no GitHub, é testado no service).
++	const tok = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
++	enc, err := service.NextecVaultEncryptForTest(tok)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := global.NextecSettingSet("gen_github_token_enc", enc); err != nil {
++		t.Fatal(err)
++	}
++	if code, out := call(map[string]string{"X-Nextec-Gen-Secret": sec}); code != 200 || out["github_token"] != tok {
++		t.Fatalf("token entregue ao gerador: %d %v", code, out)
++	}
++}
+diff --git a/http/controller/api/nextec_genkey.go b/http/controller/api/nextec_genkey.go
+index 06d1f3e..4575b20 100644
+--- a/http/controller/api/nextec_genkey.go
++++ b/http/controller/api/nextec_genkey.go
+@@ -17,32 +17,60 @@ const genSecretEnv = "NX_RDGEN_SHARED_SECRET"
+ // Exige o segredo compartilhado no cabeçalho X-Nextec-Gen-Secret e recusa tráfego vindo do túnel
+ // (CF-Connecting-IP ou CF-Ray), então a rota não funciona pela internet. A chave nunca vai para log.
+ func (a *NextecAgent) GenEnrollKey(c *gin.Context) {
++	if !genAuthorized(c) {
++		return
++	}
++	key, epoch, _, err := service.NextecEnrollKeyInfo()
++	if err != nil || key == "" {
++		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal_error"})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"enroll_key": key, "epoch": epoch})
++}
++
++// genAuthorized aplica as regras das rotas internas do gerador: segredo compartilhado em tempo constante, recusa de
++// tráfego vindo do túnel e limite de falhas por IP. Responde e devolve false quando recusa.
++func genAuthorized(c *gin.Context) bool {
+ 	c.Header("Cache-Control", "no-store")
+ 	want := os.Getenv(genSecretEnv)
+ 	if want == "" {
+ 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gen_secret_not_configured"})
+-		return
++		return false
+ 	}
+ 	if c.GetHeader("CF-Connecting-IP") != "" || c.GetHeader("CF-Ray") != "" {
+ 		c.JSON(http.StatusForbidden, gin.H{"error": "internal_only"})
+-		return
++		return false
+ 	}
+ 	fk := "gen-key|" + c.ClientIP()
+ 	if !service.NextecFailCheck(fk) {
+ 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_failures"})
+-		return
++		return false
+ 	}
+ 	got := sha256.Sum256([]byte(c.GetHeader("X-Nextec-Gen-Secret")))
+ 	exp := sha256.Sum256([]byte(want))
+ 	if subtle.ConstantTimeCompare(got[:], exp[:]) != 1 {
+ 		service.NextecFailAdd(fk)
+ 		c.JSON(http.StatusUnauthorized, gin.H{"error": "gen_secret_invalid"})
++		return false
++	}
++	return true
++}
++
++// GenGitHubToken GET /api/nextec/gen/github-token
++// Uso interno: o gerador busca o token do GitHub guardado no cofre do painel a cada geração. 404 not_configured
++// quando o administrador não cadastrou token no painel (o gerador usa então a variável da stack).
++func (a *NextecAgent) GenGitHubToken(c *gin.Context) {
++	if !genAuthorized(c) {
+ 		return
+ 	}
+-	key, epoch, _, err := service.NextecEnrollKeyInfo()
+-	if err != nil || key == "" {
++	tok, err := service.NextecGenToken()
++	if err != nil {
+ 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal_error"})
+ 		return
+ 	}
+-	c.JSON(http.StatusOK, gin.H{"enroll_key": key, "epoch": epoch})
++	if tok == "" {
++		c.JSON(http.StatusNotFound, gin.H{"error": "not_configured"})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"github_token": tok})
+ }
+diff --git a/http/router/admin.go b/http/router/admin.go
+index c642a22..0c4e906 100644
+--- a/http/router/admin.go
++++ b/http/router/admin.go
+@@ -86,6 +86,10 @@ func NextecBind(adg *gin.RouterGroup) {
+ 	rg.GET("/enroll-key", enr.Key)
+ 	rg.POST("/enroll-key/rotate", enr.Rotate)
+ 	rg.GET("/secrets/audit", sec.Audit)
++	gtk := &admin.NextecGenToken{}
++	rg.GET("/gen-token", gtk.Status)
++	rg.POST("/gen-token", gtk.Set)
++	rg.POST("/gen-token/clear", gtk.Clear)
+ 
+ 	dev := &admin.NextecDevices{}
+ 	rg.GET("/devices", dev.List)
+diff --git a/http/router/api.go b/http/router/api.go
+index 3fa9e59..ffb80e9 100644
+--- a/http/router/api.go
++++ b/http/router/api.go
+@@ -56,6 +56,7 @@ func ApiInit(g *gin.Engine) {
+ 		frg.POST("/nextec/agent/self-enroll", ag.SelfEnroll)
+ 		// Nextec: o gerador (rdgen, rede interna da stack) busca a credencial de inscrição vigente
+ 		frg.GET("/nextec/gen/enroll-key", ag.GenEnrollKey)
++		frg.GET("/nextec/gen/github-token", ag.GenGitHubToken)
+ 		frg.POST("/nextec/agent/invite", ag.InviteClaim)
+ 		frg.POST("/nextec/agent/sync", ag.Sync)
+ 		frg.POST("/nextec/agent/password", ag.Password)
+diff --git a/service/nextec_gen_token.go b/service/nextec_gen_token.go
+new file mode 100644
+index 0000000..301c575
+--- /dev/null
++++ b/service/nextec_gen_token.go
+@@ -0,0 +1,156 @@
++package service
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/global"
++)
++
++// Token do GitHub do gerador (rdgen): é ele que dispara os builds no GitHub Actions. Antes só existia como variável
++// da stack (GERADOR_GH_TOKEN), e trocar um token vencido exigia entrar no Portainer. Agora o administrador troca na
++// tela Gerador do painel. O token fica no cofre do painel (AES-256-GCM, mesma chave das senhas dos servidores), nunca
++// volta para a tela nem para log; só o gerador o recebe, pela rota interna /api/nextec/gen/github-token, autenticada
++// pelo segredo compartilhado. Sem token aqui, o gerador continua usando a variável da stack.
++
++const (
++	settingGenTokenEnc  = "gen_github_token_enc"
++	settingGenTokenMeta = "gen_github_token_meta"
++	nextecGenRepoEnv    = "NX_RDGEN_REPO" // dono/repositório do gerador (padrão Sou-Nextec/rdgen)
++	nextecGenRepoPadrao = "Sou-Nextec/rdgen"
++)
++
++var (
++	// Formatos do GitHub: token clássico (ghp_) e token de acesso refinado (github_pat_).
++	nextecGitHubTokenRe = regexp.MustCompile(`^(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,255})$`)
++	nextecGenRepoRe     = regexp.MustCompile(`^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$`)
++	nextecGenTokenMu    sync.Mutex
++	nextecGitHubAPI     = "https://api.github.com" // trocado só nos testes
++
++	ErrNextecGenTokenFormat      = errors.New("formato de token do GitHub inválido")
++	ErrNextecGenTokenRejected    = errors.New("o GitHub recusou o token")
++	ErrNextecGenTokenNoAccess    = errors.New("o token não enxerga o Actions do repositório do gerador")
++	ErrNextecGenTokenUnreachable = errors.New("não foi possível falar com o GitHub")
++)
++
++// NextecGenTokenStatus é o que a tela mostra: nunca o token, só se existe, quando, quem e o final dele.
++type NextecGenTokenStatus struct {
++	Configured bool   `json:"configured"`
++	SetAt      int64  `json:"set_at"`
++	SetBy      string `json:"set_by"`
++	Last4      string `json:"last4"`
++	Repo       string `json:"repo"`
++}
++
++type nextecGenTokenMeta struct {
++	SetAt int64  `json:"set_at"`
++	SetBy string `json:"set_by"`
++	Last4 string `json:"last4"`
++}
++
++// NextecGenRepo devolve o repositório do gerador (NX_RDGEN_REPO); valor inválido volta ao padrão.
++func NextecGenRepo() string {
++	if v := strings.TrimSpace(os.Getenv(nextecGenRepoEnv)); nextecGenRepoRe.MatchString(v) {
++		return v
++	}
++	return nextecGenRepoPadrao
++}
++
++// nextecGenTokenCheck confere no GitHub se o token lê o Actions do repositório do gerador. Variável para os testes.
++var nextecGenTokenCheck = func(token, repo string) error {
++	client := &http.Client{
++		Timeout:       10 * time.Second,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++	req, err := http.NewRequest(http.MethodGet, nextecGitHubAPI+"/repos/"+repo+"/actions/workflows?per_page=1", nil)
++	if err != nil {
++		return ErrNextecGenTokenUnreachable
++	}
++	req.Header.Set("Authorization", "Bearer "+token)
++	req.Header.Set("Accept", "application/vnd.github+json")
++	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
++	res, err := client.Do(req)
++	if err != nil {
++		return ErrNextecGenTokenUnreachable
++	}
++	defer res.Body.Close()
++	switch {
++	case res.StatusCode == http.StatusOK:
++		return nil
++	case res.StatusCode == http.StatusUnauthorized:
++		return ErrNextecGenTokenRejected
++	case res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusNotFound:
++		return ErrNextecGenTokenNoAccess
++	default:
++		return ErrNextecGenTokenUnreachable
++	}
++}
++
++// NextecGenTokenSet confere o formato, testa no GitHub e só então guarda o token cifrado.
++func NextecGenTokenSet(token, by string) error {
++	token = strings.TrimSpace(token)
++	if !nextecGitHubTokenRe.MatchString(token) {
++		return ErrNextecGenTokenFormat
++	}
++	if err := nextecGenTokenCheck(token, NextecGenRepo()); err != nil {
++		return err
++	}
++	enc, err := vaultEncrypt(token)
++	if err != nil {
++		return err
++	}
++	meta, _ := json.Marshal(nextecGenTokenMeta{SetAt: time.Now().Unix(), SetBy: by, Last4: token[len(token)-4:]})
++	nextecGenTokenMu.Lock()
++	defer nextecGenTokenMu.Unlock()
++	if err := global.NextecSettingSet(settingGenTokenEnc, enc); err != nil {
++		return err
++	}
++	return global.NextecSettingSet(settingGenTokenMeta, string(meta))
++}
++
++// NextecGenTokenClear apaga o token do painel: o gerador volta a usar a variável da stack.
++func NextecGenTokenClear() error {
++	nextecGenTokenMu.Lock()
++	defer nextecGenTokenMu.Unlock()
++	if err := global.NextecSettingSet(settingGenTokenEnc, ""); err != nil {
++		return err
++	}
++	return global.NextecSettingSet(settingGenTokenMeta, "")
++}
++
++// NextecGenTokenStatusGet descreve o token guardado sem revelá-lo.
++func NextecGenTokenStatusGet() NextecGenTokenStatus {
++	st := NextecGenTokenStatus{Repo: NextecGenRepo()}
++	nextecGenTokenMu.Lock()
++	enc, raw := global.NextecSettingGet(settingGenTokenEnc), global.NextecSettingGet(settingGenTokenMeta)
++	nextecGenTokenMu.Unlock()
++	if enc == "" {
++		return st
++	}
++	var m nextecGenTokenMeta
++	_ = json.Unmarshal([]byte(raw), &m)
++	st.Configured, st.SetAt, st.SetBy, st.Last4 = true, m.SetAt, m.SetBy, m.Last4
++	return st
++}
++
++// NextecGenToken devolve o token em claro para o gerador. Vazio quando não há token no painel.
++func NextecGenToken() (string, error) {
++	nextecGenTokenMu.Lock()
++	enc := global.NextecSettingGet(settingGenTokenEnc)
++	nextecGenTokenMu.Unlock()
++	if enc == "" {
++		return "", nil
++	}
++	return vaultDecrypt(enc)
++}
++
++// NextecVaultEncryptForTest cifra com a chave do cofre; usado pelos testes de outros pacotes (cifrar não revela nada).
++func NextecVaultEncryptForTest(plain string) (string, error) {
++	return vaultEncrypt(plain)
++}
+diff --git a/service/nextec_gen_token_test.go b/service/nextec_gen_token_test.go
+new file mode 100644
+index 0000000..dfecc98
+--- /dev/null
++++ b/service/nextec_gen_token_test.go
+@@ -0,0 +1,154 @@
++package service
++
++import (
++	"bytes"
++	"encoding/base64"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/lejianwen/rustdesk-api/v2/global"
++)
++
++const tokenTeste = "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRS"
++
++// Ambiente isolado: pasta de dados temporária (configurações), chave do cofre de teste e verificador do GitHub falso.
++func genTokenEnv(t *testing.T, check func(token, repo string) error) *[]string {
++	t.Helper()
++	wd, _ := os.Getwd()
++	if err := os.Chdir(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	oldOnce, oldKey, oldErr := nextecVaultKeyOnce, nextecVaultKeyValue, nextecVaultKeyErr
++	nextecVaultKeyOnce, nextecVaultKeyValue, nextecVaultKeyErr = sync.Once{}, nil, nil
++	t.Setenv("NEXTEC_VAULT_KEY", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x41}, 32)))
++	oldCheck := nextecGenTokenCheck
++	chamadas := &[]string{}
++	nextecGenTokenCheck = func(token, repo string) error {
++		*chamadas = append(*chamadas, repo)
++		return check(token, repo)
++	}
++	t.Cleanup(func() {
++		_ = os.Chdir(wd)
++		nextecGenTokenCheck = oldCheck
++		nextecVaultKeyOnce, nextecVaultKeyValue, nextecVaultKeyErr = oldOnce, oldKey, oldErr
++	})
++	return chamadas
++}
++
++func TestGenTokenSetEncryptsAndNeverShowsToken(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	if err := NextecGenTokenSet("  "+tokenTeste+"\n", "admin"); err != nil {
++		t.Fatal(err)
++	}
++	// Em disco só o texto cifrado.
++	raw, err := os.ReadFile(global.NextecSettingsFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(string(raw), tokenTeste) || strings.Contains(string(raw), "github_pat_") {
++		t.Fatal("o token não pode ficar em claro no arquivo de configurações")
++	}
++	st := NextecGenTokenStatusGet()
++	if !st.Configured || st.SetBy != "admin" || st.Last4 != tokenTeste[len(tokenTeste)-4:] || st.SetAt == 0 || st.Repo != "Sou-Nextec/rdgen" {
++		t.Fatalf("status: %#v", st)
++	}
++	got, err := NextecGenToken()
++	if err != nil || got != tokenTeste {
++		t.Fatalf("o gerador recebe o token decifrado: %q %v", got, err)
++	}
++}
++
++func TestGenTokenRejectsBadFormatWithoutCallingGitHub(t *testing.T) {
++	chamadas := genTokenEnv(t, func(string, string) error { return nil })
++	for _, ruim := range []string{"", "abc", "ghp_curto", "Bearer " + tokenTeste, tokenTeste + " extra", "gho_" + strings.Repeat("a", 36)} {
++		if err := NextecGenTokenSet(ruim, "admin"); err != ErrNextecGenTokenFormat {
++			t.Fatalf("%q: %v", ruim, err)
++		}
++	}
++	if len(*chamadas) != 0 {
++		t.Fatal("formato inválido não pode ir ao GitHub")
++	}
++	if err := NextecGenTokenSet("ghp_"+strings.Repeat("A1", 18), "admin"); err != nil {
++		t.Fatalf("token clássico ghp_ vale: %v", err)
++	}
++}
++
++// Regressão: token vencido (o caso que travou o gerador) é recusado e não substitui o token que funciona.
++func TestGenTokenRefusedByGitHubKeepsPrevious(t *testing.T) {
++	recusar := false
++	genTokenEnv(t, func(string, string) error {
++		if recusar {
++			return ErrNextecGenTokenRejected
++		}
++		return nil
++	})
++	if err := NextecGenTokenSet(tokenTeste, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	recusar = true
++	outro := "ghp_" + strings.Repeat("Z9", 18)
++	if err := NextecGenTokenSet(outro, "admin"); err != ErrNextecGenTokenRejected {
++		t.Fatalf("token recusado: %v", err)
++	}
++	if got, _ := NextecGenToken(); got != tokenTeste {
++		t.Fatal("o token anterior precisa continuar valendo")
++	}
++}
++
++func TestGenTokenClearFallsBackToStack(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	if got, err := NextecGenToken(); got != "" || err != nil {
++		t.Fatalf("sem token cadastrado: %q %v", got, err)
++	}
++	if err := NextecGenTokenSet(tokenTeste, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	if err := NextecGenTokenClear(); err != nil {
++		t.Fatal(err)
++	}
++	if got, _ := NextecGenToken(); got != "" || NextecGenTokenStatusGet().Configured {
++		t.Fatal("remover apaga o token: o gerador volta à variável da stack")
++	}
++}
++
++func TestGenRepoConfigurable(t *testing.T) {
++	chamadas := genTokenEnv(t, func(string, string) error { return nil })
++	t.Setenv("NX_RDGEN_REPO", "Outra-Org/gerador")
++	_ = NextecGenTokenSet(tokenTeste, "admin")
++	t.Setenv("NX_RDGEN_REPO", "inválido/../x")
++	_ = NextecGenTokenSet(tokenTeste, "admin")
++	if len(*chamadas) != 2 || (*chamadas)[0] != "Outra-Org/gerador" || (*chamadas)[1] != "Sou-Nextec/rdgen" {
++		t.Fatalf("repositório conferido: %v", *chamadas)
++	}
++}
++
++func TestGenTokenCheckMapsGitHubAnswers(t *testing.T) {
++	cases := map[int]error{200: nil, 401: ErrNextecGenTokenRejected, 403: ErrNextecGenTokenNoAccess, 404: ErrNextecGenTokenNoAccess,
++		500: ErrNextecGenTokenUnreachable, 302: ErrNextecGenTokenUnreachable}
++	for status, want := range cases {
++		var gotAuth, gotPath string
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			gotAuth, gotPath = r.Header.Get("Authorization"), r.URL.Path
++			if status == 302 {
++				http.Redirect(w, r, "https://exemplo.invalid/", http.StatusFound) // redirecionamento não é seguido
++				return
++			}
++			w.WriteHeader(status)
++		}))
++		old := nextecGitHubAPI
++		nextecGitHubAPI = srv.URL
++		err := nextecGenTokenCheck(tokenTeste, "Sou-Nextec/rdgen")
++		nextecGitHubAPI = old
++		srv.Close()
++		if err != want {
++			t.Fatalf("HTTP %d: %v, esperado %v", status, err, want)
++		}
++		if gotAuth != "Bearer "+tokenTeste || gotPath != "/repos/Sou-Nextec/rdgen/actions/workflows" {
++			t.Fatalf("pedido ao GitHub: %q %q", gotAuth, gotPath)
++		}
++	}
++}

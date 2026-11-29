@@ -7,9 +7,12 @@
           <el-tab-pane label="Identidade visual" name="branding"/>
           <el-tab-pane label="Itens gerados" name="generated"/>
         </el-tabs>
-        <el-button class="nx-open" @click="open">
-          <el-icon aria-hidden="true"><el-icon-TopRight/></el-icon><span>Abrir em outra aba</span>
-        </el-button>
+        <div class="nx-gen-actions">
+          <GeneratorToken />
+          <el-button class="nx-open" @click="open">
+            <el-icon aria-hidden="true"><el-icon-TopRight/></el-icon><span>Abrir em outra aba</span>
+          </el-button>
+        </div>
       </div>
       <ol v-if="tab !== 'branding'" class="nx-gen-flow" aria-label="Etapas para gerar e publicar um cliente">
         <li :class="{ 'is-current': tab === 'new' }" :aria-current="tab === 'new' ? 'step' : undefined"><span>1</span><strong>Gerar</strong><small>Preencha e gere o instalador.</small></li>
@@ -32,6 +35,7 @@
   import { ElMessage } from 'element-plus'
   import GeneratedClients from './GeneratedClients.vue'
   import GeneratorFrame from './GeneratorFrame.vue'
+  import GeneratorToken from './GeneratorToken.vue'
   import { nextRetry } from '@/nextec/generator-retry.mjs'
   const tab = ref('new')
   const gen = ref(null)
@@ -67,10 +71,12 @@
   .nx-gen-flow li.is-current strong { color: var(--nx-text); }
   .nx-card { background: var(--nx-surface); border-radius: var(--nx-radius-card); box-shadow: var(--nx-shadow-card); overflow: hidden; margin-bottom: 16px; }
   .nx-open { margin: 0; }
+  .nx-gen-actions { display: flex; gap: 8px; flex-wrap: wrap; }
   @media (max-width: 560px) {
     .nx-tabs-row { padding: 6px 16px 0; }
     .nx-gen-flow { margin: 12px 16px 6px; gap: 4px; }
     .nx-gen-flow small { display: none; }
     .nx-open { width: 100%; }
+    .nx-gen-actions { width: 100%; }
   }
 </style>
