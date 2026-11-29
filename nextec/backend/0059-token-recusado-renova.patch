@@ -1,0 +1,113 @@
+diff --git a/http/controller/api/nextec_gen_token_test.go b/http/controller/api/nextec_gen_token_test.go
+index eaf0e4c..b2fe240 100644
+--- a/http/controller/api/nextec_gen_token_test.go
++++ b/http/controller/api/nextec_gen_token_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"net/http/httptest"
+ 	"os"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/gin-gonic/gin"
+@@ -75,4 +76,20 @@ func TestGenGitHubTokenRoute(t *testing.T) {
+ 	if code, out := call(map[string]string{"X-Nextec-Gen-Secret": sec}); code != 200 || out["github_token"] != tok {
+ 		t.Fatalf("token entregue ao gerador: %d %v", code, out)
+ 	}
++	// O pedido de renovação passa pelas mesmas travas e entrega o token vigente quando não há App.
++	r.GET("/tok-refresh", (&NextecAgent{}).GenGitHubToken)
++	req := httptest.NewRequest("GET", "/tok-refresh?refresh=1", nil)
++	req.RemoteAddr = "172.20.0.7:1234"
++	req.Header.Set("X-Nextec-Gen-Secret", "errado")
++	w := httptest.NewRecorder()
++	r.ServeHTTP(w, req)
++	if w.Code != 401 {
++		t.Fatalf("renovação sem segredo: %d", w.Code)
++	}
++	req.Header.Set("X-Nextec-Gen-Secret", sec)
++	w = httptest.NewRecorder()
++	r.ServeHTTP(w, req)
++	if w.Code != 200 || !strings.Contains(w.Body.String(), tok) {
++		t.Fatalf("renovação: %d", w.Code)
++	}
+ }
+diff --git a/http/controller/api/nextec_genkey.go b/http/controller/api/nextec_genkey.go
+index 4575b20..ce55b25 100644
+--- a/http/controller/api/nextec_genkey.go
++++ b/http/controller/api/nextec_genkey.go
+@@ -56,14 +56,20 @@ func genAuthorized(c *gin.Context) bool {
+ 	return true
+ }
+ 
+-// GenGitHubToken GET /api/nextec/gen/github-token
++// GenGitHubToken GET /api/nextec/gen/github-token[?refresh=1]
++// O token do App pode levar até 10 s para ser emitido pelo GitHub; o gerador espera 15 s.
+ // Uso interno: o gerador busca o token do GitHub guardado no cofre do painel a cada geração. 404 not_configured
+ // quando o administrador não cadastrou token no painel (o gerador usa então a variável da stack).
+ func (a *NextecAgent) GenGitHubToken(c *gin.Context) {
+ 	if !genAuthorized(c) {
+ 		return
+ 	}
+-	tok, err := service.NextecGenToken()
++	get := service.NextecGenToken
++	if c.Query("refresh") == "1" {
++		// O GitHub recusou o token entregue antes: não reaproveita o cache do App (ver NextecGenTokenRefresh).
++		get = service.NextecGenTokenRefresh
++	}
++	tok, err := get()
+ 	if err != nil {
+ 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal_error"})
+ 		return
+diff --git a/service/nextec_gen_app.go b/service/nextec_gen_app.go
+index 11e887e..0a0d448 100644
+--- a/service/nextec_gen_app.go
++++ b/service/nextec_gen_app.go
+@@ -317,3 +317,12 @@ func nextecGenAppToken() (string, error) {
+ 	nextecGenAppCache.token, nextecGenAppCache.exp = tok, exp
+ 	return tok, nil
+ }
++
++// NextecGenTokenRefresh atende o pedido do gerador depois de o GitHub recusar o token entregue (HTTP 401: token do App
++// revogado ou App removido): descarta o token do App em cache e devolve um recém-gerado ou, se o App falhar, a reserva.
++func NextecGenTokenRefresh() (string, error) {
++	nextecGenAppMu.Lock()
++	nextecGenAppCache.token, nextecGenAppCache.exp = "", time.Time{}
++	nextecGenAppMu.Unlock()
++	return NextecGenToken()
++}
+diff --git a/service/nextec_gen_app_test.go b/service/nextec_gen_app_test.go
+index f7f2c99..2a686cb 100644
+--- a/service/nextec_gen_app_test.go
++++ b/service/nextec_gen_app_test.go
+@@ -266,3 +266,31 @@ func TestGenAppErrorWithoutPersonalTokenIsReported(t *testing.T) {
+ 		t.Fatalf("sem reserva, o erro chega ao gerador (que usa a stack): %q %v", tok, err)
+ 	}
+ }
++
++// Regressão (revisão do PR #137): token do App em cache revogado no GitHub. O pedido de renovação do gerador descarta o
++// cache: sai um token novo do App ou, se o App não emitir mais, a reserva (token pessoal).
++func TestGenTokenRefreshSkipsRevokedCachedAppToken(t *testing.T) {
++	genTokenEnv(t, func(string, string) error { return nil })
++	resetAppCache(t)
++	key, keyPEM := appKeyPEM(t, false)
++	gh := newFakeGitHub(t, key, "55")
++	nextecGenTokenCheck = func(string, string) error { return nil }
++	if err := NextecGenTokenSet(tokenTeste, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	if err := NextecGenAppSet("55", keyPEM, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	emCache, _ := NextecGenToken()
++	if again, _ := NextecGenToken(); again != emCache {
++		t.Fatal("sem pedido de renovação o cache vale")
++	}
++	novo, err := NextecGenTokenRefresh()
++	if err != nil || novo == emCache || !strings.HasPrefix(novo, "ghs_") {
++		t.Fatalf("renovação gera outro token do App: %q (cache %q) %v", novo, emCache, err)
++	}
++	gh.actionsOK = false // App removido ou sem permissão: não emite mais
++	if res, err := NextecGenTokenRefresh(); err != nil || res != tokenTeste {
++		t.Fatalf("sem App, a renovação entrega a reserva: %q %v", res, err)
++	}
++}
