@@ -7,7 +7,11 @@ Cada versão segue o padrão `maior.menor.correção`. Esta página aparece no p
 Conexões ativas mostram quem conectou, e há uma senha padrão global.
 
 - **Quem conectou:** aparecia "Não identificado". O número da conexão recomeça quando o app da máquina reinicia, e o painel gravava o nome em um registro antigo. Agora grava no registro certo, com o nome do usuário logado no aplicativo de quem conectou. Vale para conexões novas.
-- **Senha padrão global:** em Segurança > Senhas dos servidores, o administrador cadastra uma senha que toda máquina com senha automática ligada passa a usar, no lugar da senha própria. Desligar volta ao sorteio por máquina. Os agentes já instalados aplicam sem reinstalar. Cadastro e remoção ficam na Auditoria.
+- **Senha padrão global:** em Segurança > Senhas dos servidores, o administrador cadastra uma senha que as máquinas com senha automática ligada passam a usar, no lugar da senha própria. Os agentes atualizados aplicam sem reinstalar. Cadastro e remoção ficam na Auditoria.
+  - No **Conectar**, só administradores recebem essa senha. Os demais usuários continuam podendo abrir a conexão, mas não recebem a senha.
+  - Desligar a senha padrão, ou a senha automática de uma máquina, faz a máquina voltar a ter senha própria.
+  - Máquina desligada, sem agente atualizado ou com o agente removido continua com a senha que recebeu.
+  - O administrador local de qualquer máquina consegue obter a senha padrão: use só se esse risco for aceitável.
 
 ## 2.12.10
 

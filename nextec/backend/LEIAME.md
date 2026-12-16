@@ -79,8 +79,10 @@ No login externo com Microsoft Entra ID, a API busca a foto em `graph.microsoft.
 
 ## Patch 0060: quem conectou e senha padrão global
 
-- `InfoByPeerIdAndConnId` devolve o registro mais novo (o `conn_id` recomeça quando o app reinicia). No login da conexão, `from_name` passa a ser o usuário do painel com sessão ativa no dispositivo de origem (`user_tokens.device_id`).
+- `InfoByPeerIdAndConnId` devolve o registro mais novo (o `conn_id` recomeça quando o app reinicia). No login da conexão, `from_name` passa a ser o usuário ativo do painel com sessão no dispositivo de origem (`user_tokens.device_id` com o mesmo `device_uuid` do Peer).
 - Senha padrão global: `GET/POST /api/admin/nextec/secrets/standard` e `POST .../standard/clear`. Cifrada com o cofre em `data/nextec-settings.json`; vai ao agente em `operation.pending_password` (protocolo `transaction_v1`).
+- `nextec_device_secrets.active_standard` e `pending_standard` (colunas novas, aditivas) marcam qual senha padrão está em uso; é essa marca que decide quem troca (inclusive ao desligar a regra) e quem não a recebe no `connect-link` (só administrador). Operação pendente nunca é cancelada: o agente pode já ter aplicado.
+- Testes: `service/nextec_standard_password_test.go` e `http/controller/api/nextec_conn_audit_test.go`.
 
 ## Patch 0008: cofre de senhas
 

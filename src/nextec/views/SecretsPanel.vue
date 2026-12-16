@@ -27,7 +27,7 @@
       </ol>
     </section>
 
-    <standard-password/>
+    <standard-password @changed="load(true)"/>
 
     <div class="nx-bar">
       <el-input v-model="q" class="nx-search" clearable placeholder="Buscar máquina, ID ou cliente" aria-label="Buscar máquina">
@@ -582,13 +582,14 @@
     const err = agentError(row)
     if (err && c.state !== 'sem_agente') out.push(`${err.text} ${err.action || ''}`.trim())
     // regra pronta (a origem e o intervalo ficam na coluna Regra da senha)
-    if (row.managed && c.state === 'ativo') out.push(`Senha troca a cada ${every(row.interval_minutes)}`)
+    if (row.standard) out.push('Usa a senha padrão global')
+    else if (row.managed && c.state === 'ativo') out.push(`Senha troca a cada ${every(row.interval_minutes)}`)
     else if (row.managed && c.offline) out.push('Regra pronta; a troca volta quando a máquina ligar')
     else if (row.managed && c.state === 'parado') out.push('Regra pronta, mas o agente está parado')
     else if (row.managed) out.push('Regra pronta, falta o agente')
     else out.push('Senha automática desligada')
     if (row.has_password) {
-      out.push(`Senha versão ${row.version}, trocada ${ago(row.active_at).toLowerCase()}${row.managed ? ', próxima ' + until(row.next_rotation_at) : ''}`)
+      out.push(`Senha versão ${row.version}, trocada ${ago(row.active_at).toLowerCase()}${row.managed && !row.standard ? ', próxima ' + until(row.next_rotation_at) : ''}`)
     } else if (row.managed && c.state === 'ativo' && !err) out.push('Aguardando a primeira troca')
     if (row.force_rotate && row.enrolled) out.push('Troca solicitada: começa em até 1 minuto')
     if (!out.length) out.push('Sem mais detalhes.')
@@ -747,7 +748,8 @@
       if (r) { ElMessage.success(cmd === 'on' ? 'Senha automática ligada.' : 'Senha automática desligada.'); load() }
     }
     if (cmd === 'unenroll') {
-      const c = await ElMessageBox.confirm('Remove o agente e apaga as senhas guardadas desta máquina. A senha que está nela continua valendo até você trocá-la ou reinstalar o agente.',
+      const keeps = row.standard ? ' Atenção: ela está com a senha padrão global e vai continuar com ela. Para tirar, desligue antes a senha automática nesta máquina e espere o agente trocar.' : ''
+      const c = await ElMessageBox.confirm('Remove o agente e apaga as senhas guardadas desta máquina. A senha que está nela continua valendo até você trocá-la ou reinstalar o agente.' + keeps,
         'Remover agente', { confirmButtonText: 'Remover', cancelButtonText: 'Cancelar', type: 'warning' }).catch(() => false)
       if (!c) return
       if (await secretsUnenroll(row.peer_id).catch(() => false)) { ElMessage.success('Agente removido.'); load() }
@@ -923,7 +925,7 @@
   const actionText = {
     connect: 'Conectou com a senha', reveal: 'Viu a senha', rotated: 'Senha trocada', rotate_now: 'Pediu troca imediata',
     policy_set: 'Mudou a regra', policy_remove: 'Removeu a regra', unenroll: 'Removeu o agente', agent_enroll: 'Agente cadastrado',
-    agent_key_new: 'Gerou chave de cadastro',
+    agent_key_new: 'Gerou chave de cadastro', standard_set: 'Cadastrou a senha padrão', standard_clear: 'Desligou a senha padrão',
     self_enroll: 'Máquina se inscreveu', enroll_assign: 'Atribuiu a um cliente', enroll_rule_change: 'Mudou a regra da máquina', enroll_identity_conflict: 'Recusou: identidade da máquina mudou',
     agent_identity_conflict: 'Agente recusado: identidade da máquina mudou', enroll_reject: 'Rejeitou inscrição',
     enroll_block: 'Bloqueou máquina', enroll_unblock: 'Desbloqueou máquina', enroll_key_rotate: 'Girou a credencial de inscrição',
