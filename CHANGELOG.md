@@ -10,6 +10,7 @@ Conexões ativas mostram quem conectou, e há uma senha padrão global.
 - **Senha padrão global:** em Segurança > Senhas dos servidores, o administrador cadastra uma senha que as máquinas com senha automática ligada passam a usar, no lugar da senha própria. Os agentes atualizados aplicam sem reinstalar. Cadastro e remoção ficam na Auditoria.
   - No **Conectar**, só administradores recebem essa senha. Os demais usuários continuam podendo abrir a conexão, mas não recebem a senha.
   - Desligar a senha padrão, ou a senha automática de uma máquina, faz a máquina voltar a ter senha própria.
+  - Ao trocar ou desligar a senha padrão, a máquina sai da senha antiga na próxima consulta do agente, mesmo com técnico conectado. Uma troca que ainda não tinha sido aplicada pode aplicar a senha antiga uma vez, corrigida na consulta seguinte.
   - Máquina desligada, sem agente atualizado ou com o agente removido continua com a senha que recebeu.
   - O administrador local de qualquer máquina consegue obter a senha padrão: use só se esse risco for aceitável.
 

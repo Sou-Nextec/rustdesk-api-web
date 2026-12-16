@@ -244,10 +244,10 @@ index 0000000..9c4dee6
 +	return u.Username
 +}
 diff --git a/service/nextec_secret.go b/service/nextec_secret.go
-index 9e0ca40..6a56bcb 100644
+index 9e0ca40..2bcd5f1 100644
 --- a/service/nextec_secret.go
 +++ b/service/nextec_secret.go
-@@ -531,32 +531,61 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
+@@ -531,32 +531,67 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
  					return err
  				}
  				state.Recovery = true
@@ -266,6 +266,8 @@ index 9e0ca40..6a56bcb 100644
 +			if err != nil {
 +				return err
 +			}
++			// Senha padrão que já foi trocada ou desligada: pode ter vazado, então a saída não espera técnico desconectar.
++			revoked := d.ActiveStandard != 0 && d.ActiveStandard != target
  			if !enabled {
 -				state.Managed = false
 -				return nil
@@ -290,7 +292,11 @@ index 9e0ca40..6a56bcb 100644
 +				}
 +				due = d.StandardDueAt
 +			} else if target != 0 && d.ActiveEnc != "" {
-+				return nil // já está com a senha padrão vigente
++				// Já está com a senha padrão vigente: um pedido de troca (mudança de cliente ou regra) não tem o que trocar.
++				if d.ForceRotate {
++					return tx.Model(&model.NextecDeviceSecret{}).Where("id = ?", d.Id).Update("force_rotate", false).Error
++				}
++				return nil
 +			}
 +			if d.ActiveEnc != "" && !d.ForceRotate && now < due {
  				return nil
@@ -298,7 +304,7 @@ index 9e0ca40..6a56bcb 100644
  			// Troca agendada com técnico conectado: adia (nextec_rotation_defer.go). A troca manual (Trocar agora) e a
  			// primeira senha não esperam.
 -			if d.ActiveEnc != "" && !d.ForceRotate && nextecShouldDeferRotation(peerID, d.NextRotationAt, d.LastSessionAt, now) {
-+			if d.ActiveEnc != "" && !d.ForceRotate && nextecShouldDeferRotation(peerID, due, d.LastSessionAt, now) {
++			if d.ActiveEnc != "" && !d.ForceRotate && !revoked && nextecShouldDeferRotation(peerID, due, d.LastSessionAt, now) {
  				return nil
  			}
 +			pendingEnc := ""
@@ -316,7 +322,7 @@ index 9e0ca40..6a56bcb 100644
  			if res.Error != nil {
  				return res.Error
  			}
-@@ -564,7 +593,7 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
+@@ -564,7 +599,7 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
  				return errNextecCASRetry
  			}
  			state.Rotate = true
@@ -325,7 +331,7 @@ index 9e0ca40..6a56bcb 100644
  			return nil
  		})
  		if errors.Is(err, errNextecCASRetry) {
-@@ -679,7 +708,7 @@ func NextecAgentConfirm(ip, peerID, token string) error {
+@@ -679,7 +714,7 @@ func NextecAgentConfirm(ip, peerID, token string) error {
  		Updates(map[string]interface{}{
  			"active_enc": d.PendingEnc, "pending_enc": "", "version": d.Version + 1,
  			"active_at": now, "next_rotation_at": now + int64(interval)*60, "force_rotate": false,
@@ -334,7 +340,7 @@ index 9e0ca40..6a56bcb 100644
  		})
  	if res.Error != nil {
  		return res.Error
-@@ -728,6 +757,7 @@ func NextecAgentConfirmTransaction(ip, peerID, token, operationID string, pendin
+@@ -728,6 +763,7 @@ func NextecAgentConfirmTransaction(ip, peerID, token, operationID string, pendin
  		"pending_operation": "", "pending_version": 0, "last_operation_id": operationID,
  		"active_at": now, "next_rotation_at": now + int64(interval)*60, "force_rotate": false,
  		"last_error": "", "last_error_at": 0,
@@ -342,7 +348,7 @@ index 9e0ca40..6a56bcb 100644
  	}
  	res := DB.Model(&model.NextecDeviceSecret{}).
  		Where("id = ? AND peer_id = ? AND token_hash = ? AND awaiting_approval = ? AND protocol_version = 1 AND version = ? AND pending_operation = ? AND pending_version = ? AND pending_enc = ?", d.Id, peerID, d.TokenHash, false, pendingVersion-1, operationID, pendingVersion, d.PendingEnc).
-@@ -745,7 +775,11 @@ func NextecAgentConfirmTransaction(ip, peerID, token, operationID string, pendin
+@@ -745,7 +781,11 @@ func NextecAgentConfirmTransaction(ip, peerID, token, operationID string, pendin
  		}
  		return ErrNextecOperationConflict
  	}
@@ -355,7 +361,7 @@ index 9e0ca40..6a56bcb 100644
  	return nil
  }
  
-@@ -774,6 +808,7 @@ type NextecSecretDevice struct {
+@@ -774,6 +814,7 @@ type NextecSecretDevice struct {
  	LastError           string `json:"last_error,omitempty"`
  	LastErrorAt         int64  `json:"last_error_at,omitempty"`
  	ForceRotate         bool   `json:"force_rotate"`
@@ -363,7 +369,7 @@ index 9e0ca40..6a56bcb 100644
  	// Inscrição global
  	State       string `json:"state,omitempty"`     // pending | assigned (vazio: máquina sem agente)
  	StaleKey    bool   `json:"stale_key,omitempty"` // pendente inscrita com credencial já girada
-@@ -927,6 +962,7 @@ func NextecSecretDevices() []*NextecSecretDevice {
+@@ -927,6 +968,7 @@ func NextecSecretDevices() []*NextecSecretDevice {
  				}
  			}
  			dv.HasPassword = s.ActiveEnc != ""
@@ -371,7 +377,7 @@ index 9e0ca40..6a56bcb 100644
  			dv.Pending = s.PendingEnc != ""
  			dv.Version, dv.ActiveAt, dv.NextRotationAt = s.Version, s.ActiveAt, s.NextRotationAt
  			dv.LastSeenAt, dv.LastSyncAt, dv.ForceRotate = s.LastSeenAt, s.LastSyncAt, s.ForceRotate
-@@ -1038,6 +1074,16 @@ func nextecEnrollRejectsByPeer() map[string]*model.NextecEnrollReject {
+@@ -1038,6 +1080,16 @@ func nextecEnrollRejectsByPeer() map[string]*model.NextecEnrollReject {
  
  // NextecSecretRotateNow manda trocar a senha na próxima verificação do agente.
  func NextecSecretRotateNow(peerID string) error {
@@ -388,7 +394,7 @@ index 9e0ca40..6a56bcb 100644
  	res := DB.Model(&model.NextecDeviceSecret{}).Where("peer_id = ? AND awaiting_approval = ?", peerID, false).Update("force_rotate", true)
  	if res.Error != nil {
  		return res.Error
-@@ -1065,6 +1111,7 @@ type NextecRevealed struct {
+@@ -1065,6 +1117,7 @@ type NextecRevealed struct {
  	Pending  string `json:"pending,omitempty"`
  	Version  int    `json:"version"`
  	ActiveAt int64  `json:"active_at"`
@@ -396,7 +402,7 @@ index 9e0ca40..6a56bcb 100644
  }
  
  // NextecSecretReveal devolve a senha vigente (e a pendente, se houver) em texto, para o admin.
-@@ -1090,7 +1137,7 @@ func NextecSecretReveal(peerID string) (*NextecRevealed, error) {
+@@ -1090,7 +1143,7 @@ func NextecSecretReveal(peerID string) (*NextecRevealed, error) {
  	if active == "" && pending == "" {
  		return nil, errors.New("a máquina ainda não tem senha")
  	}
@@ -405,7 +411,7 @@ index 9e0ca40..6a56bcb 100644
  }
  
  // ---------- conectar pelo painel ----------
-@@ -1173,6 +1220,10 @@ func NextecConnectPassword(u *model.User, peerID string) (string, bool) {
+@@ -1173,6 +1226,10 @@ func NextecConnectPassword(u *model.User, peerID string) (string, bool) {
  	if DB.Where("peer_id = ?", peerID).First(d).Error != nil || d.ActiveEnc == "" || d.AwaitingApproval || !nextecDeviceIdentityOK(d) {
  		return "", true
  	}
@@ -521,10 +527,10 @@ index 0000000..d5f3ec4
 +}
 diff --git a/service/nextec_standard_password_test.go b/service/nextec_standard_password_test.go
 new file mode 100644
-index 0000000..5489041
+index 0000000..8b0eae5
 --- /dev/null
 +++ b/service/nextec_standard_password_test.go
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,233 @@
 +package service
 +
 +import (
@@ -639,6 +645,41 @@ index 0000000..5489041
 +	applyStandard(t, peerID, token)
 +	if err := NextecSecretRotateNow(peerID); err == nil {
 +		t.Fatal("troca imediata aceita com senha padrão")
++	}
++}
++
++// Pedido de troca em máquina já na senha padrão é baixado, em vez de ficar pendente para sempre.
++func TestStandardPasswordClearsStuckForceRotate(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	applyStandard(t, peerID, token)
++	db.Model(&model.NextecDeviceSecret{}).Where("peer_id = ?", peerID).Update("force_rotate", true)
++	if st := syncV1(t, peerID, token); st.Operation != nil {
++		t.Fatalf("não há o que trocar: %#v", st.Operation)
++	}
++	d := &model.NextecDeviceSecret{}
++	db.Where("peer_id = ?", peerID).First(d)
++	if d.ForceRotate {
++		t.Fatal("pedido de troca ficou preso")
++	}
++}
++
++// Senha padrão desligada (vazamento) sai da máquina mesmo com técnico conectado.
++func TestRevokedStandardPasswordDoesNotWaitForSession(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	if err := db.AutoMigrate(&model.AuditConn{}); err != nil {
++		t.Fatal(err)
++	}
++	resetNextecSessions(t)
++	applyStandard(t, peerID, token)
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	if err := NextecStandardClear(); err != nil {
++		t.Fatal(err)
++	}
++	if st := syncV1(t, peerID, token); st.Operation == nil {
++		t.Fatalf("senha revogada ficou na máquina: %#v", st)
 +	}
 +}
 +
