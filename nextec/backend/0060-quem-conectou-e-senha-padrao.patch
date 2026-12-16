@@ -1,0 +1,766 @@
+diff --git a/global/nextec.go b/global/nextec.go
+index c2d5f17..3db42df 100644
+--- a/global/nextec.go
++++ b/global/nextec.go
+@@ -143,6 +143,21 @@ func NextecSettingGet(key string) string {
+ 	return v
+ }
+ 
++// NextecSettingRead é o NextecSettingGet que não confunde falha de leitura com chave ausente.
++func NextecSettingRead(key string) (string, error) {
++	nextecSettingsMu.Lock()
++	defer nextecSettingsMu.Unlock()
++	s, err := readNextecSettings()
++	if err != nil {
++		return "", err
++	}
++	var v string
++	if raw, ok := s[key]; ok {
++		err = json.Unmarshal(raw, &v)
++	}
++	return v, err
++}
++
+ // NextecSettingSet grava uma chave de texto nas configurações da Nextec.
+ func NextecSettingSet(key, value string) error {
+ 	nextecSettingsMu.Lock()
+diff --git a/http/controller/admin/nextec_secret.go b/http/controller/admin/nextec_secret.go
+index 7ec34ab..003c987 100644
+--- a/http/controller/admin/nextec_secret.go
++++ b/http/controller/admin/nextec_secret.go
+@@ -105,7 +105,11 @@ func (n *NextecSecret) Reveal(c *gin.Context) {
+ 		response.Fail(c, 101, err.Error())
+ 		return
+ 	}
+-	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), f.Id, "reveal", nextecIP(c), "")
++	standardDetail := ""
++	if r.Standard {
++		standardDetail = "senha padrão"
++	}
++	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), f.Id, "reveal", nextecIP(c), standardDetail)
+ 	response.Success(c, r)
+ }
+ 
+@@ -142,3 +146,39 @@ func (n *NextecSecret) AgentKey(c *gin.Context) {
+ func (n *NextecSecret) Audit(c *gin.Context) {
+ 	response.Success(c, &gin.H{"list": service.NextecSecretAuditList(300)})
+ }
++
++// StandardStatus informa se há senha padrão global (a senha em si nunca volta por aqui)
++// @Router /admin/nextec/secrets/standard [get]
++func (n *NextecSecret) StandardStatus(c *gin.Context) {
++	response.Success(c, service.NextecStandardStatusGet())
++}
++
++// StandardSet cadastra a senha padrão global, com registro em auditoria
++// @Router /admin/nextec/secrets/standard [post]
++func (n *NextecSecret) StandardSet(c *gin.Context) {
++	f := &struct {
++		Password string `json:"password" binding:"required"`
++	}{}
++	if err := c.ShouldBindJSON(f); err != nil {
++		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
++		return
++	}
++	u := service.AllService.UserService.CurUser(c)
++	if err := service.NextecStandardSet(f.Password, u.Username); err != nil {
++		response.Fail(c, 101, err.Error())
++		return
++	}
++	service.NextecSecretAuditAdd(u, "", "standard_set", nextecIP(c), "")
++	response.Success(c, service.NextecStandardStatusGet())
++}
++
++// StandardClear remove a senha padrão global
++// @Router /admin/nextec/secrets/standard/clear [post]
++func (n *NextecSecret) StandardClear(c *gin.Context) {
++	if err := service.NextecStandardClear(); err != nil {
++		response.Fail(c, 101, err.Error())
++		return
++	}
++	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), "", "standard_clear", nextecIP(c), "")
++	response.Success(c, service.NextecStandardStatusGet())
++}
+diff --git a/http/controller/api/audit.go b/http/controller/api/audit.go
+index a8c01dd..b7d940c 100644
+--- a/http/controller/api/audit.go
++++ b/http/controller/api/audit.go
+@@ -45,6 +45,10 @@ func (a *Audit) AuditConn(c *gin.Context) {
+ 	} else if af.Action == "" {
+ 		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
+ 		if ex.Id != 0 {
++			// vale o usuário do painel logado no aplicativo de quem conectou, não o nome que o app informou
++			if name := service.NextecConnUserName(ac.FromPeer); name != "" {
++				ac.FromName = name
++			}
+ 			up := &model.AuditConn{
+ 				IdModel:   model.IdModel{Id: ex.Id},
+ 				FromPeer:  ac.FromPeer,
+diff --git a/http/controller/api/nextec_conn_audit_test.go b/http/controller/api/nextec_conn_audit_test.go
+new file mode 100644
+index 0000000..b26ca4e
+--- /dev/null
++++ b/http/controller/api/nextec_conn_audit_test.go
+@@ -0,0 +1,57 @@
++package api
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"github.com/lejianwen/rustdesk-api/v2/service"
++	"gorm.io/driver/sqlite"
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++)
++
++// Regressão do "Não identificado": o login da conexão tem de ir para o registro novo, com o usuário do painel.
++func TestAuditConnRecordsPanelUserOnNewestConnection(t *testing.T) {
++	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := db.AutoMigrate(&model.AuditConn{}, &model.User{}, &model.UserToken{}, &model.Peer{}); err != nil {
++		t.Fatal(err)
++	}
++	sqlDB, _ := db.DB()
++	sqlDB.SetMaxOpenConns(1)
++	oldDB, oldService := service.DB, service.AllService
++	service.DB, service.AllService = db, &service.Service{AuditService: &service.AuditService{}}
++	t.Cleanup(func() { service.DB, service.AllService = oldDB, oldService; sqlDB.Close() })
++
++	u := &model.User{Username: "tecnico@exemplo"}
++	db.Create(u)
++	db.Create(&model.UserToken{UserId: u.Id, DeviceId: "111111111", DeviceUuid: "u1", Token: "a", ExpiredAt: time.Now().Unix() + 3600})
++	db.Create(&model.Peer{Id: "111111111", Uuid: "u1"})
++	db.Create(&model.AuditConn{PeerId: "555555555", ConnId: 1, FromName: "antigo"})
++
++	r := gin.New()
++	r.POST("/audit/conn", (&Audit{}).AuditConn)
++	post := func(body string) {
++		req := httptest.NewRequest("POST", "/audit/conn", strings.NewReader(body))
++		req.Header.Set("Content-Type", "application/json")
++		w := httptest.NewRecorder()
++		r.ServeHTTP(w, req)
++		if w.Code != 200 {
++			t.Fatalf("audit: %d %s", w.Code, w.Body.String())
++		}
++	}
++	post(`{"action":"new","conn_id":1,"id":"555555555","ip":"10.0.0.1"}`)
++	post(`{"conn_id":1,"id":"555555555","peer":["111111111","usuario-windows"],"type":0,"session_id":1}`)
++
++	var list []model.AuditConn
++	db.Order("id").Find(&list)
++	if len(list) != 2 || list[0].FromName != "antigo" || list[1].FromName != "tecnico@exemplo" || list[1].FromPeer != "111111111" {
++		t.Fatalf("registros: %#v", list)
++	}
++}
+diff --git a/http/router/admin.go b/http/router/admin.go
+index 67cfc97..702ae4e 100644
+--- a/http/router/admin.go
++++ b/http/router/admin.go
+@@ -86,6 +86,9 @@ func NextecBind(adg *gin.RouterGroup) {
+ 	rg.GET("/enroll-key", enr.Key)
+ 	rg.POST("/enroll-key/rotate", enr.Rotate)
+ 	rg.GET("/secrets/audit", sec.Audit)
++	rg.GET("/secrets/standard", sec.StandardStatus)
++	rg.POST("/secrets/standard", sec.StandardSet)
++	rg.POST("/secrets/standard/clear", sec.StandardClear)
+ 	gtk := &admin.NextecGenToken{}
+ 	rg.GET("/gen-token", gtk.Status)
+ 	rg.POST("/gen-token", gtk.Set)
+diff --git a/model/nextec_secret.go b/model/nextec_secret.go
+index 0053aba..fd7a01f 100644
+--- a/model/nextec_secret.go
++++ b/model/nextec_secret.go
+@@ -54,6 +54,12 @@ type NextecDeviceSecret struct {
+ 	Uuid             string `gorm:"not null;default:''" json:"-"`
+ 	// Solicitação aberta depois de uma rejeição anterior do mesmo ID (identidade nova).
+ 	AfterReject bool `gorm:"not null;default:false" json:"after_reject"`
++	// Senha padrão global: id do cadastro usado na senha vigente e na pendente (0 = senha própria) e desde quando a
++	// entrada ou saída dela está vencida.
++	ActiveStandard  int64 `gorm:"not null;default:0" json:"-"`
++	PendingStandard int64 `gorm:"not null;default:0" json:"-"`
++	StandardDueAt   int64 `gorm:"not null;default:0" json:"-"`
++	StandardDueFor  int64 `gorm:"not null;default:0" json:"-"`
+ 	// Nome do app instalado, enviado pelo agente (nextec-marker.json). Define o protocolo do link da máquina.
+ 	AppName string `gorm:"not null;default:'';size:64" json:"-"`
+ 	TimeModel
+diff --git a/service/audit.go b/service/audit.go
+index 70b110a..3d5b984 100644
+--- a/service/audit.go
++++ b/service/audit.go
+@@ -36,10 +36,10 @@ func (as *AuditService) UpdateAuditConn(u *model.AuditConn) error {
+ 	return DB.Model(u).Updates(u).Error
+ }
+ 
+-// InfoByPeerIdAndConnId
++// InfoByPeerIdAndConnId devolve o registro mais novo: o conn_id recomeça quando o app da máquina reinicia.
+ func (as *AuditService) InfoByPeerIdAndConnId(peerId string, connId int64) (res *model.AuditConn) {
+ 	res = &model.AuditConn{}
+-	DB.Where("peer_id = ? and conn_id = ?", peerId, connId).First(res)
++	DB.Where("peer_id = ? and conn_id = ?", peerId, connId).Order("id desc").First(res)
+ 	return
+ }
+ 
+diff --git a/service/nextec_conn_user.go b/service/nextec_conn_user.go
+new file mode 100644
+index 0000000..9c4dee6
+--- /dev/null
++++ b/service/nextec_conn_user.go
+@@ -0,0 +1,30 @@
++package service
++
++import (
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/model"
++)
++
++// NextecConnUserName devolve o usuário do painel com login ativo no app do dispositivo fromPeer ("" se não houver).
++// O login tem de vir do mesmo aparelho (uuid) que o painel conhece para esse ID: só o ID é informado pelo cliente e
++// qualquer usuário poderia declarar o ID de outro.
++func NextecConnUserName(fromPeer string) string {
++	if fromPeer == "" {
++		return ""
++	}
++	t := &model.UserToken{}
++	uuids := DB.Model(&model.Peer{}).Select("uuid").Where("id = ? AND uuid <> ''", fromPeer)
++	if DB.Where("device_id = ? AND expired_at > ? AND device_uuid IN (?)", fromPeer, time.Now().Unix(), uuids).
++		Order("id desc").Limit(1).Find(t).Error != nil || t.Id == 0 {
++		return ""
++	}
++	u := &model.User{}
++	if DB.Where("id = ? AND status = ?", t.UserId, model.COMMON_STATUS_ENABLE).Limit(1).Find(u).Error != nil || u.Id == 0 {
++		return ""
++	}
++	if u.Nickname != "" {
++		return u.Nickname
++	}
++	return u.Username
++}
+diff --git a/service/nextec_secret.go b/service/nextec_secret.go
+index 9e0ca40..2bcd5f1 100644
+--- a/service/nextec_secret.go
++++ b/service/nextec_secret.go
+@@ -531,32 +531,67 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
+ 					return err
+ 				}
+ 				state.Recovery = true
+-				state.Managed = enabled
+-				state.Rotate = enabled
++				state.Managed = enabled || d.ActiveStandard != 0
++				state.Rotate = state.Managed
+ 				state.Operation = &NextecAgentOperation{
+ 					OperationID: d.PendingOperation, PendingVersion: d.PendingVersion,
+ 					PendingPassword: password,
+ 				}
+ 				return nil
+ 			}
++			// target é a senha padrão que a máquina deve ter (0 = senha própria: sem senha padrão ou regra desligada).
++			standard, target, err := nextecStandardPassword()
++			if err != nil {
++				return err
++			}
++			// Senha padrão que já foi trocada ou desligada: pode ter vazado, então a saída não espera técnico desconectar.
++			revoked := d.ActiveStandard != 0 && d.ActiveStandard != target
+ 			if !enabled {
+-				state.Managed = false
+-				return nil
++				if d.ActiveStandard == 0 {
++					state.Managed = false
++					return nil
++				}
++				standard, target = "", 0
++				state.Managed = true // a máquina precisa largar a senha padrão antes de sair da regra
+ 			}
+ 			now := time.Now().Unix()
+-			if d.ActiveEnc != "" && !d.ForceRotate && now < d.NextRotationAt {
++			due := d.NextRotationAt
++			if d.ActiveStandard != target {
++				// Entrada ou saída da senha padrão: vence já. O prazo fica gravado para o adiamento ter limite.
++				if d.StandardDueAt == 0 || d.StandardDueFor != target {
++					d.StandardDueAt, d.StandardDueFor = now, target
++					if err := tx.Model(&model.NextecDeviceSecret{}).Where("id = ?", d.Id).
++						Updates(map[string]interface{}{"standard_due_at": now, "standard_due_for": target}).Error; err != nil {
++						return err
++					}
++				}
++				due = d.StandardDueAt
++			} else if target != 0 && d.ActiveEnc != "" {
++				// Já está com a senha padrão vigente: um pedido de troca (mudança de cliente ou regra) não tem o que trocar.
++				if d.ForceRotate {
++					return tx.Model(&model.NextecDeviceSecret{}).Where("id = ?", d.Id).Update("force_rotate", false).Error
++				}
++				return nil
++			}
++			if d.ActiveEnc != "" && !d.ForceRotate && now < due {
+ 				return nil
+ 			}
+ 			// Troca agendada com técnico conectado: adia (nextec_rotation_defer.go). A troca manual (Trocar agora) e a
+ 			// primeira senha não esperam.
+-			if d.ActiveEnc != "" && !d.ForceRotate && nextecShouldDeferRotation(peerID, d.NextRotationAt, d.LastSessionAt, now) {
++			if d.ActiveEnc != "" && !d.ForceRotate && !revoked && nextecShouldDeferRotation(peerID, due, d.LastSessionAt, now) {
+ 				return nil
+ 			}
++			pendingEnc := ""
++			if standard != "" {
++				if pendingEnc, err = vaultEncrypt(standard); err != nil {
++					return err
++				}
++			}
+ 			operationID := randomHex(32)
+ 			pendingVersion := d.Version + 1
+ 			res := tx.Model(&model.NextecDeviceSecret{}).
+ 				Where("id = ? AND peer_id = ? AND token_hash = ? AND protocol_version = 1 AND version = ? AND pending_operation = '' AND pending_enc = ''", d.Id, peerID, tokenHash, d.Version).
+-				Updates(map[string]interface{}{"pending_operation": operationID, "pending_version": pendingVersion})
++				Updates(map[string]interface{}{"pending_operation": operationID, "pending_version": pendingVersion, "pending_enc": pendingEnc, "pending_standard": target})
+ 			if res.Error != nil {
+ 				return res.Error
+ 			}
+@@ -564,7 +599,7 @@ func nextecAgentSyncTransaction(deviceID uint, peerID, tokenHash string, enabled
+ 				return errNextecCASRetry
+ 			}
+ 			state.Rotate = true
+-			state.Operation = &NextecAgentOperation{OperationID: operationID, PendingVersion: pendingVersion}
++			state.Operation = &NextecAgentOperation{OperationID: operationID, PendingVersion: pendingVersion, PendingPassword: standard}
+ 			return nil
+ 		})
+ 		if errors.Is(err, errNextecCASRetry) {
+@@ -679,7 +714,7 @@ func NextecAgentConfirm(ip, peerID, token string) error {
+ 		Updates(map[string]interface{}{
+ 			"active_enc": d.PendingEnc, "pending_enc": "", "version": d.Version + 1,
+ 			"active_at": now, "next_rotation_at": now + int64(interval)*60, "force_rotate": false,
+-			"last_error": "", "last_error_at": 0,
++			"last_error": "", "last_error_at": 0, "active_standard": 0,
+ 		})
+ 	if res.Error != nil {
+ 		return res.Error
+@@ -728,6 +763,7 @@ func NextecAgentConfirmTransaction(ip, peerID, token, operationID string, pendin
+ 		"pending_operation": "", "pending_version": 0, "last_operation_id": operationID,
+ 		"active_at": now, "next_rotation_at": now + int64(interval)*60, "force_rotate": false,
+ 		"last_error": "", "last_error_at": 0,
++		"active_standard": d.PendingStandard, "pending_standard": 0, "standard_due_at": 0,
+ 	}
+ 	res := DB.Model(&model.NextecDeviceSecret{}).
+ 		Where("id = ? AND peer_id = ? AND token_hash = ? AND awaiting_approval = ? AND protocol_version = 1 AND version = ? AND pending_operation = ? AND pending_version = ? AND pending_enc = ?", d.Id, peerID, d.TokenHash, false, pendingVersion-1, operationID, pendingVersion, d.PendingEnc).
+@@ -745,7 +781,11 @@ func NextecAgentConfirmTransaction(ip, peerID, token, operationID string, pendin
+ 		}
+ 		return ErrNextecOperationConflict
+ 	}
+-	NextecSecretAuditAdd(nil, peerID, "rotated", ip, "versão "+strconv.Itoa(pendingVersion))
++	detail := "versão " + strconv.Itoa(pendingVersion)
++	if d.PendingStandard != 0 {
++		detail += " (senha padrão)"
++	}
++	NextecSecretAuditAdd(nil, peerID, "rotated", ip, detail)
+ 	return nil
+ }
+ 
+@@ -774,6 +814,7 @@ type NextecSecretDevice struct {
+ 	LastError           string `json:"last_error,omitempty"`
+ 	LastErrorAt         int64  `json:"last_error_at,omitempty"`
+ 	ForceRotate         bool   `json:"force_rotate"`
++	Standard            bool   `json:"standard,omitempty"` // a senha vigente é uma senha padrão global
+ 	// Inscrição global
+ 	State       string `json:"state,omitempty"`     // pending | assigned (vazio: máquina sem agente)
+ 	StaleKey    bool   `json:"stale_key,omitempty"` // pendente inscrita com credencial já girada
+@@ -927,6 +968,7 @@ func NextecSecretDevices() []*NextecSecretDevice {
+ 				}
+ 			}
+ 			dv.HasPassword = s.ActiveEnc != ""
++			dv.Standard = s.ActiveStandard != 0
+ 			dv.Pending = s.PendingEnc != ""
+ 			dv.Version, dv.ActiveAt, dv.NextRotationAt = s.Version, s.ActiveAt, s.NextRotationAt
+ 			dv.LastSeenAt, dv.LastSyncAt, dv.ForceRotate = s.LastSeenAt, s.LastSyncAt, s.ForceRotate
+@@ -1038,6 +1080,16 @@ func nextecEnrollRejectsByPeer() map[string]*model.NextecEnrollReject {
+ 
+ // NextecSecretRotateNow manda trocar a senha na próxima verificação do agente.
+ func NextecSecretRotateNow(peerID string) error {
++	current := &model.NextecDeviceSecret{}
++	if DB.Where("peer_id = ?", peerID).Limit(1).Find(current).Error == nil && current.ActiveStandard != 0 {
++		_, standard, err := nextecStandardPassword()
++		if err != nil {
++			return err
++		}
++		if enabled, _ := effectivePolicy(peerID, peerGroup(peerID)); enabled && standard == current.ActiveStandard {
++			return errors.New("esta máquina usa a senha padrão global: para trocar, use Trocar em Senha padrão global")
++		}
++	}
+ 	res := DB.Model(&model.NextecDeviceSecret{}).Where("peer_id = ? AND awaiting_approval = ?", peerID, false).Update("force_rotate", true)
+ 	if res.Error != nil {
+ 		return res.Error
+@@ -1065,6 +1117,7 @@ type NextecRevealed struct {
+ 	Pending  string `json:"pending,omitempty"`
+ 	Version  int    `json:"version"`
+ 	ActiveAt int64  `json:"active_at"`
++	Standard bool   `json:"standard,omitempty"`
+ }
+ 
+ // NextecSecretReveal devolve a senha vigente (e a pendente, se houver) em texto, para o admin.
+@@ -1090,7 +1143,7 @@ func NextecSecretReveal(peerID string) (*NextecRevealed, error) {
+ 	if active == "" && pending == "" {
+ 		return nil, errors.New("a máquina ainda não tem senha")
+ 	}
+-	return &NextecRevealed{Password: active, Pending: pending, Version: d.Version, ActiveAt: d.ActiveAt}, nil
++	return &NextecRevealed{Password: active, Pending: pending, Version: d.Version, ActiveAt: d.ActiveAt, Standard: d.ActiveStandard != 0}, nil
+ }
+ 
+ // ---------- conectar pelo painel ----------
+@@ -1173,6 +1226,10 @@ func NextecConnectPassword(u *model.User, peerID string) (string, bool) {
+ 	if DB.Where("peer_id = ?", peerID).First(d).Error != nil || d.ActiveEnc == "" || d.AwaitingApproval || !nextecDeviceIdentityOK(d) {
+ 		return "", true
+ 	}
++	// A senha padrão abre as máquinas de todos os clientes: só administrador a recebe no link.
++	if d.ActiveStandard != 0 && !AllService.UserService.IsAdmin(u) {
++		return "", true
++	}
+ 	pw, err := vaultDecrypt(d.ActiveEnc)
+ 	if err != nil {
+ 		Logger.Warn("nextec vault decrypt: ", err)
+diff --git a/service/nextec_standard_password.go b/service/nextec_standard_password.go
+new file mode 100644
+index 0000000..d5f3ec4
+--- /dev/null
++++ b/service/nextec_standard_password.go
+@@ -0,0 +1,97 @@
++package service
++
++import (
++	"encoding/json"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/global"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++)
++
++// Senha padrão global (Nextec): quando cadastrada, toda máquina com regra de senha ligada recebe esta senha no lugar
++// da senha sorteada. O agente já aplica a senha que vem em operation.pending_password, então não precisa reinstalar.
++// Cada máquina guarda qual senha padrão está em uso (active_standard = id do cadastro; 0 = senha própria): é essa
++// marca, e não uma varredura, que decide quem precisa trocar e quem não pode receber a senha pelo Conectar.
++const settingStandard = "secret_standard" // JSON com a senha cifrada pelo cofre, gravado numa escrita só
++
++type nextecStandardRecord struct {
++	Enc   string `json:"enc"`
++	ID    int64  `json:"id"`
++	SetAt int64  `json:"set_at"`
++	SetBy string `json:"set_by"`
++}
++
++type NextecStandardStatus struct {
++	Configured bool   `json:"configured"`
++	SetAt      int64  `json:"set_at,omitempty"`
++	SetBy      string `json:"set_by,omitempty"`
++	Broken     bool   `json:"broken,omitempty"` // cadastrada, mas o cofre não consegue ler (chave trocada)
++	Applied    int64  `json:"applied"`          // máquinas com a senha padrão vigente
++	Outdated   int64  `json:"outdated"`         // máquinas ainda com uma senha padrão antiga ou desligada
++}
++
++func nextecStandardRead() (nextecStandardRecord, error) {
++	rec := nextecStandardRecord{}
++	raw, err := global.NextecSettingRead(settingStandard)
++	if err != nil || raw == "" {
++		return rec, err
++	}
++	err = json.Unmarshal([]byte(raw), &rec)
++	return rec, err
++}
++
++// nextecStandardPassword devolve a senha padrão em claro e o id do cadastro (0 = sem senha padrão utilizável).
++// Falha ao ler as configurações é erro; senha que o cofre não decifra conta como desligada (a tela avisa).
++func nextecStandardPassword() (string, int64, error) {
++	rec, err := nextecStandardRead()
++	if err != nil || rec.Enc == "" {
++		return "", 0, err
++	}
++	password, err := vaultDecrypt(rec.Enc)
++	if err != nil {
++		Logger.Warn("nextec senha padrao ilegivel: ", err)
++		return "", 0, nil
++	}
++	return password, rec.ID, nil
++}
++
++func NextecStandardStatusGet() NextecStandardStatus {
++	st := NextecStandardStatus{}
++	rec, err := nextecStandardRead()
++	current := int64(0)
++	if err != nil {
++		st.Broken = true
++	} else if rec.Enc != "" {
++		st.Configured, st.SetAt, st.SetBy = true, rec.SetAt, rec.SetBy
++		if _, err := vaultDecrypt(rec.Enc); err != nil {
++			st.Broken = true
++		} else {
++			current = rec.ID
++			DB.Model(&model.NextecDeviceSecret{}).Where("active_standard = ?", current).Count(&st.Applied)
++		}
++	}
++	DB.Model(&model.NextecDeviceSecret{}).Where("active_standard <> 0 AND active_standard <> ?", current).Count(&st.Outdated)
++	return st
++}
++
++// NextecStandardSet cadastra ou troca a senha padrão. As máquinas recebem na próxima consulta do agente.
++func NextecStandardSet(password, by string) error {
++	if !nextecPasswordPattern.MatchString(password) {
++		return ErrNextecBadPassword
++	}
++	enc, err := vaultEncrypt(password)
++	if err != nil {
++		return err
++	}
++	now := time.Now()
++	raw, err := json.Marshal(nextecStandardRecord{Enc: enc, ID: now.UnixNano(), SetAt: now.Unix(), SetBy: by})
++	if err != nil {
++		return err
++	}
++	return global.NextecSettingSet(settingStandard, string(raw))
++}
++
++// NextecStandardClear volta ao sorteio por máquina: quem está com a senha padrão troca na próxima consulta.
++func NextecStandardClear() error {
++	return global.NextecSettingSet(settingStandard, "")
++}
+diff --git a/service/nextec_standard_password_test.go b/service/nextec_standard_password_test.go
+new file mode 100644
+index 0000000..8b0eae5
+--- /dev/null
++++ b/service/nextec_standard_password_test.go
+@@ -0,0 +1,233 @@
++package service
++
++import (
++	"os"
++	"testing"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/model"
++)
++
++const testStandardPassword = "SenhaPadraoNextec2026"
++
++func inTempDir(t *testing.T) {
++	t.Helper()
++	wd, _ := os.Getwd()
++	if err := os.Chdir(t.TempDir()); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.Chdir(wd) })
++}
++
++func confirmV1(t *testing.T, peerID, token string, op *NextecAgentOperation) {
++	t.Helper()
++	if err := NextecAgentConfirmTransaction("t", peerID, token, op.OperationID, op.PendingVersion); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Com senha padrão cadastrada, o sync entrega essa senha ao agente, uma vez; ao remover, volta o sorteio.
++func TestStandardPasswordIsSentToAgentAndRemoved(t *testing.T) {
++	inTempDir(t)
++	_, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	if err := NextecStandardSet("curta", "admin"); err != ErrNextecBadPassword {
++		t.Fatalf("senha fraca aceita: %v", err)
++	}
++	if err := NextecStandardSet(testStandardPassword, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	st := syncV1(t, peerID, token)
++	if !st.Rotate || st.Operation == nil || st.Operation.PendingPassword != testStandardPassword {
++		t.Fatalf("senha padrão não enviada: %#v", st.Operation)
++	}
++	confirmV1(t, peerID, token, st.Operation)
++	if st = syncV1(t, peerID, token); st.Operation != nil {
++		t.Fatalf("máquina já com a senha padrão não deve trocar: %#v", st.Operation)
++	}
++	if err := NextecStandardClear(); err != nil {
++		t.Fatal(err)
++	}
++	st = syncV1(t, peerID, token)
++	if st.Operation == nil || st.Operation.PendingPassword != "" {
++		t.Fatalf("ao remover, o agente deve sortear outra: %#v", st.Operation)
++	}
++}
++
++// Trocar a senha padrão antes da confirmação não perde a operação que o agente pode já ter aplicado: ela é
++// confirmada e a máquina é trocada de novo, para a senha nova.
++func TestStandardPasswordChangeKeepsUnconfirmedOperation(t *testing.T) {
++	inTempDir(t)
++	_, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	setStandard(t, testStandardPassword)
++	old := syncV1(t, peerID, token).Operation
++	setStandard(t, "OutraSenhaPadrao2027")
++	confirmV1(t, peerID, token, old)
++	st := syncV1(t, peerID, token)
++	if st.Operation == nil || st.Operation.PendingPassword != "OutraSenhaPadrao2027" {
++		t.Fatalf("máquina ficou com a senha padrão antiga: %#v", st.Operation)
++	}
++}
++
++func setStandard(t *testing.T, password string) {
++	t.Helper()
++	if err := NextecStandardSet(password, "admin"); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func applyStandard(t *testing.T, peerID, token string) {
++	t.Helper()
++	setStandard(t, testStandardPassword)
++	confirmV1(t, peerID, token, syncV1(t, peerID, token).Operation)
++}
++
++// Desligar a regra de quem está com a senha padrão tira a senha padrão da máquina.
++func TestStandardPasswordIsRemovedWhenRuleIsDisabled(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	applyStandard(t, peerID, token)
++	db.Model(&model.NextecSecretPolicy{}).Where("1 = 1").Update("enabled", false)
++	st := syncV1(t, peerID, token)
++	if !st.Managed || st.Operation == nil || st.Operation.PendingPassword != "" {
++		t.Fatalf("senha padrão ficou na máquina fora da regra: %#v", st)
++	}
++	confirmV1NoOp := st.Operation
++	if err := NextecAgentProposeTransaction("t", peerID, token, confirmV1NoOp.OperationID, confirmV1NoOp.PendingVersion, "SenhaPropriaDaMaquina01"); err != nil {
++		t.Fatal(err)
++	}
++	confirmV1(t, peerID, token, confirmV1NoOp)
++	if st = syncV1(t, peerID, token); st.Managed || st.Operation != nil {
++		t.Fatalf("fora da regra e sem senha padrão não deve ser gerenciada: %#v", st)
++	}
++}
++
++// "Trocar agora" não finge trocar a senha de quem usa a senha padrão.
++func TestRotateNowIsRefusedWithStandardPassword(t *testing.T) {
++	inTempDir(t)
++	_, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	applyStandard(t, peerID, token)
++	if err := NextecSecretRotateNow(peerID); err == nil {
++		t.Fatal("troca imediata aceita com senha padrão")
++	}
++}
++
++// Pedido de troca em máquina já na senha padrão é baixado, em vez de ficar pendente para sempre.
++func TestStandardPasswordClearsStuckForceRotate(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	applyStandard(t, peerID, token)
++	db.Model(&model.NextecDeviceSecret{}).Where("peer_id = ?", peerID).Update("force_rotate", true)
++	if st := syncV1(t, peerID, token); st.Operation != nil {
++		t.Fatalf("não há o que trocar: %#v", st.Operation)
++	}
++	d := &model.NextecDeviceSecret{}
++	db.Where("peer_id = ?", peerID).First(d)
++	if d.ForceRotate {
++		t.Fatal("pedido de troca ficou preso")
++	}
++}
++
++// Senha padrão desligada (vazamento) sai da máquina mesmo com técnico conectado.
++func TestRevokedStandardPasswordDoesNotWaitForSession(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	if err := db.AutoMigrate(&model.AuditConn{}); err != nil {
++		t.Fatal(err)
++	}
++	resetNextecSessions(t)
++	applyStandard(t, peerID, token)
++	NextecHeartbeat(peerID, []int64{7}, 0)
++	if err := NextecStandardClear(); err != nil {
++		t.Fatal(err)
++	}
++	if st := syncV1(t, peerID, token); st.Operation == nil {
++		t.Fatalf("senha revogada ficou na máquina: %#v", st)
++	}
++}
++
++// Quem não é administrador não recebe a senha padrão pelo Conectar, mesmo lendo o cofre da máquina.
++func TestConnectPasswordHidesStandardFromNonAdmin(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	if err := db.AutoMigrate(&model.AddressBook{}); err != nil {
++		t.Fatal(err)
++	}
++	oldUser := AllService.UserService
++	AllService.UserService = &UserService{}
++	t.Cleanup(func() { AllService.UserService = oldUser })
++	yes, no := true, false
++	admin, dono := &model.User{IsAdmin: &yes}, &model.User{IsAdmin: &no}
++	admin.Id, dono.Id = 1, 2
++	db.Model(&model.Peer{}).Where("id = ?", peerID).Update("user_id", dono.Id)
++	applyStandard(t, peerID, token)
++	if pw, ok := NextecConnectPassword(dono, peerID); !ok || pw != "" {
++		t.Fatalf("usuário comum recebeu a senha padrão: %q %v", pw, ok)
++	}
++	if pw, _ := NextecConnectPassword(admin, peerID); pw != testStandardPassword {
++		t.Fatalf("administrador sem a senha: %q", pw)
++	}
++	if err := NextecStandardClear(); err != nil {
++		t.Fatal(err)
++	}
++	// Desligada mas ainda aplicada na máquina: continua valendo nas outras, segue escondida.
++	if pw, _ := NextecConnectPassword(dono, peerID); pw != "" {
++		t.Fatalf("senha padrão antiga entregue: %q", pw)
++	}
++	if st := NextecStandardStatusGet(); st.Configured || st.Outdated != 1 {
++		t.Fatalf("status: %#v", st)
++	}
++}
++
++// Regra desligada não recebe a senha padrão.
++func TestStandardPasswordSkipsDisabledRule(t *testing.T) {
++	inTempDir(t)
++	_, peerID, token := transactionTestDB(t, 1, 3, false)
++	if err := NextecStandardSet(testStandardPassword, "admin"); err != nil {
++		t.Fatal(err)
++	}
++	if st := syncV1(t, peerID, token); st.Operation != nil || st.Managed {
++		t.Fatalf("regra desligada recebeu senha: %#v", st)
++	}
++}
++
++// O nome de quem conectou vem do login do painel no dispositivo de origem.
++func TestConnUserNameComesFromPanelLogin(t *testing.T) {
++	db, _, _ := transactionTestDB(t, 1, 0, true)
++	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.Peer{}); err != nil {
++		t.Fatal(err)
++	}
++	u := &model.User{Username: "tecnico", Nickname: "Técnico Um"}
++	db.Create(u)
++	db.Create(&model.Peer{Id: "111111111", Uuid: "u1"})
++	db.Create(&model.Peer{Id: "222222222", Uuid: "u2"})
++	db.Create(&model.Peer{Id: "666666666", Uuid: "u6"})
++	db.Create(&model.UserToken{UserId: u.Id, DeviceId: "666666666", DeviceUuid: "outro-aparelho", Token: "c", ExpiredAt: time.Now().Unix() + 3600})
++	db.Create(&model.UserToken{UserId: u.Id, DeviceUuid: "u1", DeviceId: "111111111", Token: "a", ExpiredAt: time.Now().Unix() + 3600})
++	db.Create(&model.UserToken{UserId: u.Id, DeviceId: "222222222", DeviceUuid: "u2", Token: "b", ExpiredAt: time.Now().Unix() - 1})
++	if got := NextecConnUserName("111111111"); got != "Técnico Um" {
++		t.Fatalf("usuário logado: %q", got)
++	}
++	if got := NextecConnUserName("222222222") + NextecConnUserName("333333333") + NextecConnUserName("666666666") + NextecConnUserName(""); got != "" {
++		t.Fatalf("sem login ativo deveria ser vazio: %q", got)
++	}
++}
++
++// Regressão: o conn_id recomeça quando o app reinicia; o login e o fechamento valem para o registro mais novo.
++func TestAuditConnLookupTakesNewestRecord(t *testing.T) {
++	db, _, _ := transactionTestDB(t, 1, 0, true)
++	if err := db.AutoMigrate(&model.AuditConn{}); err != nil {
++		t.Fatal(err)
++	}
++	db.Create(&model.AuditConn{PeerId: "444444444", ConnId: 1, FromName: "antigo"})
++	novo := &model.AuditConn{PeerId: "444444444", ConnId: 1}
++	db.Create(novo)
++	if got := (&AuditService{}).InfoByPeerIdAndConnId("444444444", 1); got.Id != novo.Id {
++		t.Fatalf("pegou o registro antigo: %d (novo %d)", got.Id, novo.Id)
++	}
++}

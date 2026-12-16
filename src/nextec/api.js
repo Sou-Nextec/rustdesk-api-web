@@ -46,6 +46,9 @@ export const secretsUnenroll = (id) => request({ url: '/nextec/secrets/unenroll'
 export const secretsAgentKey = () => request({ url: '/nextec/secrets/agent-key', method: 'post', data: {} })
 export const secretsBootstrap = (id) => request({ url: '/nextec/secrets/bootstrap', method: 'post', data: { id } })
 export const secretsAudit = () => request({ url: '/nextec/secrets/audit' })
+export const secretsStandard = () => request({ url: '/nextec/secrets/standard' })
+export const secretsStandardSet = (password) => request({ url: '/nextec/secrets/standard', method: 'post', data: { password } })
+export const secretsStandardClear = () => request({ url: '/nextec/secrets/standard/clear', method: 'post', data: {} })
 
 // patch 0009: atualização do app pelo painel (somente admin)
 export const updatesOverview = () => request({ url: '/nextec/updates' })
