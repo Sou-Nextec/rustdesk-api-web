@@ -27,6 +27,8 @@
       </ol>
     </section>
 
+    <standard-password/>
+
     <div class="nx-bar">
       <el-input v-model="q" class="nx-search" clearable placeholder="Buscar máquina, ID ou cliente" aria-label="Buscar máquina">
         <template #prefix><el-icon><el-icon-Search/></el-icon></template>
@@ -480,6 +482,7 @@
   import { list as groupList, create as groupCreate } from '@/api/device_group'
   import { list as peerList, update as peerUpdate } from '@/api/peer'
   import MachineSteps from './MachineSteps.vue'
+  import StandardPassword from './StandardPassword.vue'
   import { timeAgo } from '@/utils/time'
   import {
     secretsOverview, secretsPolicy, secretsRotate, secretsReveal, secretsUnenroll, secretsBootstrap, secretsAudit,

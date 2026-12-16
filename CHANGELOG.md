@@ -2,6 +2,13 @@
 
 Cada versão segue o padrão `maior.menor.correção`. Esta página aparece no painel em **Novidades** (menu do usuário).
 
+## 2.13.0
+
+Conexões ativas mostram quem conectou, e há uma senha padrão global.
+
+- **Quem conectou:** aparecia "Não identificado". O número da conexão recomeça quando o app da máquina reinicia, e o painel gravava o nome em um registro antigo. Agora grava no registro certo, com o nome do usuário logado no aplicativo de quem conectou. Vale para conexões novas.
+- **Senha padrão global:** em Segurança > Senhas dos servidores, o administrador cadastra uma senha que toda máquina com senha automática ligada passa a usar, no lugar da senha própria. Desligar volta ao sorteio por máquina. Os agentes já instalados aplicam sem reinstalar. Cadastro e remoção ficam na Auditoria.
+
 ## 2.12.10
 
 Gerador: acesso ao GitHub cadastrado no próprio painel, sem token para renovar.

@@ -77,6 +77,11 @@ No login externo com Microsoft Entra ID, a API busca a foto em `graph.microsoft.
 
 `GET` e `POST /api/admin/nextec/client-templates` (somente admin) guardam a lista de modelos de cliente (subgrupos e quem acessa cada um) em `data/nextec-settings.json`, junto com as demais configurações. A tela Clientes usa isso para criar um cliente já com os subgrupos e as permissões do modelo.
 
+## Patch 0060: quem conectou e senha padrão global
+
+- `InfoByPeerIdAndConnId` devolve o registro mais novo (o `conn_id` recomeça quando o app reinicia). No login da conexão, `from_name` passa a ser o usuário do painel com sessão ativa no dispositivo de origem (`user_tokens.device_id`).
+- Senha padrão global: `GET/POST /api/admin/nextec/secrets/standard` e `POST .../standard/clear`. Cifrada com o cofre em `data/nextec-settings.json`; vai ao agente em `operation.pending_password` (protocolo `transaction_v1`).
+
 ## Patch 0008: cofre de senhas
 
 Troca automática da senha permanente do RustDesk nos servidores. Um agente (tarefa agendada, a cada 5 min, como SYSTEM) pergunta ao painel se é hora de trocar, gera a senha, envia como pendente, aplica com `--password` e só então confirma. Se aplicar falhar, a senha anterior continua valendo no painel.
