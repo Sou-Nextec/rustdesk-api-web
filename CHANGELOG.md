@@ -2,6 +2,15 @@
 
 Cada versão segue o padrão `maior.menor.correção`. Esta página aparece no painel em **Novidades** (menu do usuário).
 
+## 2.14.0
+
+Liberação da senha padrão para usuários que não são administradores.
+
+- Em Segurança > Senhas dos servidores, **Liberar usuários** escolhe quem, além dos administradores, recebe a senha padrão no **Conectar**.
+- A liberação não dá acesso a máquinas: a pessoa continua precisando do acesso ao cliente.
+- A senha padrão vale em todos os clientes. Ao retirar alguém, troque a senha.
+- A mudança fica na Auditoria, com os nomes.
+
 ## 2.13.0
 
 Conexões ativas mostram quem conectou, e há uma senha padrão global.

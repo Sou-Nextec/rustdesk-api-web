@@ -1,0 +1,248 @@
+diff --git a/http/controller/admin/nextec_secret.go b/http/controller/admin/nextec_secret.go
+index 003c987..e18a7ae 100644
+--- a/http/controller/admin/nextec_secret.go
++++ b/http/controller/admin/nextec_secret.go
+@@ -172,6 +172,25 @@ func (n *NextecSecret) StandardSet(c *gin.Context) {
+ 	response.Success(c, service.NextecStandardStatusGet())
+ }
+ 
++// StandardUsers define quem, além dos administradores, recebe a senha padrão no Conectar
++// @Router /admin/nextec/secrets/standard/users [post]
++func (n *NextecSecret) StandardUsers(c *gin.Context) {
++	f := &struct {
++		UserIds []uint `json:"user_ids"`
++	}{}
++	if err := c.ShouldBindJSON(f); err != nil {
++		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
++		return
++	}
++	names, err := service.NextecStandardSetUsers(f.UserIds)
++	if err != nil {
++		response.Fail(c, 101, err.Error())
++		return
++	}
++	service.NextecSecretAuditAdd(service.AllService.UserService.CurUser(c), "", "standard_users", nextecIP(c), names)
++	response.Success(c, service.NextecStandardStatusGet())
++}
++
+ // StandardClear remove a senha padrão global
+ // @Router /admin/nextec/secrets/standard/clear [post]
+ func (n *NextecSecret) StandardClear(c *gin.Context) {
+diff --git a/http/router/admin.go b/http/router/admin.go
+index 702ae4e..8931c4a 100644
+--- a/http/router/admin.go
++++ b/http/router/admin.go
+@@ -89,6 +89,7 @@ func NextecBind(adg *gin.RouterGroup) {
+ 	rg.GET("/secrets/standard", sec.StandardStatus)
+ 	rg.POST("/secrets/standard", sec.StandardSet)
+ 	rg.POST("/secrets/standard/clear", sec.StandardClear)
++	rg.POST("/secrets/standard/users", sec.StandardUsers)
+ 	gtk := &admin.NextecGenToken{}
+ 	rg.GET("/gen-token", gtk.Status)
+ 	rg.POST("/gen-token", gtk.Set)
+diff --git a/service/nextec_secret.go b/service/nextec_secret.go
+index 2bcd5f1..de4788c 100644
+--- a/service/nextec_secret.go
++++ b/service/nextec_secret.go
+@@ -1226,8 +1226,8 @@ func NextecConnectPassword(u *model.User, peerID string) (string, bool) {
+ 	if DB.Where("peer_id = ?", peerID).First(d).Error != nil || d.ActiveEnc == "" || d.AwaitingApproval || !nextecDeviceIdentityOK(d) {
+ 		return "", true
+ 	}
+-	// A senha padrão abre as máquinas de todos os clientes: só administrador a recebe no link.
+-	if d.ActiveStandard != 0 && !AllService.UserService.IsAdmin(u) {
++	// A senha padrão abre as máquinas de todos os clientes: só administrador ou usuário liberado a recebe no link.
++	if d.ActiveStandard != 0 && !NextecStandardAllowed(u) {
+ 		return "", true
+ 	}
+ 	pw, err := vaultDecrypt(d.ActiveEnc)
+diff --git a/service/nextec_standard_grant.go b/service/nextec_standard_grant.go
+new file mode 100644
+index 0000000..78d51c7
+--- /dev/null
++++ b/service/nextec_standard_grant.go
+@@ -0,0 +1,107 @@
++package service
++
++import (
++	"encoding/json"
++	"errors"
++	"strings"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/global"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++)
++
++// Liberação da senha padrão (Nextec): além dos administradores, só os usuários desta lista a recebem no Conectar.
++// A liberação não dá acesso a máquina nenhuma: o usuário continua precisando do acesso ao cliente.
++const settingStandardUsers = "secret_standard_users"
++
++// Cada liberação guarda também a data de criação da conta: um id reaproveitado depois de excluir um usuário não
++// herda a permissão.
++type nextecStandardGrant struct {
++	ID      uint  `json:"id"`
++	Created int64 `json:"created"`
++}
++
++func nextecUserCreated(u *model.User) int64 {
++	return time.Time(u.CreatedAt).Unix()
++}
++
++func nextecStandardGrants() ([]nextecStandardGrant, error) {
++	raw, err := global.NextecSettingRead(settingStandardUsers)
++	if err != nil || raw == "" {
++		return nil, err
++	}
++	var list []nextecStandardGrant
++	err = json.Unmarshal([]byte(raw), &list)
++	return list, err
++}
++
++// NextecStandardAllowed diz se o usuário pode receber a senha padrão global.
++func NextecStandardAllowed(u *model.User) bool {
++	if u == nil || u.Id == 0 {
++		return false
++	}
++	if AllService.UserService.IsAdmin(u) {
++		return true
++	}
++	grants, err := nextecStandardGrants()
++	if err != nil {
++		Logger.Warn("nextec liberacoes da senha padrao: ", err)
++		return false
++	}
++	for _, g := range grants {
++		if g.ID != u.Id {
++			continue
++		}
++		// Lê a conta de novo: a data não vem em todos os caminhos que montam o usuário da sessão.
++		current := &model.User{}
++		return DB.Where("id = ?", u.Id).Limit(1).Find(current).Error == nil && current.Id != 0 && nextecUserCreated(current) == g.Created
++	}
++	return false
++}
++
++// NextecStandardUsers devolve os ids liberados cujas contas ainda existem.
++func NextecStandardUsers() []uint {
++	ids := []uint{}
++	grants, err := nextecStandardGrants()
++	if err != nil {
++		return ids
++	}
++	for _, g := range grants {
++		u := &model.User{}
++		if DB.Where("id = ?", g.ID).Limit(1).Find(u).Error == nil && u.Id != 0 && nextecUserCreated(u) == g.Created {
++			ids = append(ids, g.ID)
++		}
++	}
++	return ids
++}
++
++// NextecStandardSetUsers substitui a lista de liberados e devolve os nomes, para a auditoria.
++func NextecStandardSetUsers(ids []uint) (string, error) {
++	grants, names, seen := []nextecStandardGrant{}, []string{}, map[uint]bool{}
++	for _, id := range ids {
++		if seen[id] {
++			continue
++		}
++		seen[id] = true
++		u := &model.User{}
++		if err := DB.Where("id = ?", id).Limit(1).Find(u).Error; err != nil {
++			return "", err
++		}
++		if u.Id == 0 {
++			return "", errors.New("usuário não encontrado; atualize a tela e tente de novo")
++		}
++		grants = append(grants, nextecStandardGrant{ID: u.Id, Created: nextecUserCreated(u)})
++		names = append(names, u.Username)
++	}
++	raw, err := json.Marshal(grants)
++	if err != nil {
++		return "", err
++	}
++	if err := global.NextecSettingSet(settingStandardUsers, string(raw)); err != nil {
++		return "", err
++	}
++	if len(names) == 0 {
++		return "ninguém além dos administradores", nil
++	}
++	return strings.Join(names, ", "), nil
++}
+diff --git a/service/nextec_standard_password.go b/service/nextec_standard_password.go
+index d5f3ec4..a3ddc27 100644
+--- a/service/nextec_standard_password.go
++++ b/service/nextec_standard_password.go
+@@ -28,6 +28,7 @@ type NextecStandardStatus struct {
+ 	Broken     bool   `json:"broken,omitempty"` // cadastrada, mas o cofre não consegue ler (chave trocada)
+ 	Applied    int64  `json:"applied"`          // máquinas com a senha padrão vigente
+ 	Outdated   int64  `json:"outdated"`         // máquinas ainda com uma senha padrão antiga ou desligada
++	Allowed    []uint `json:"allowed"`          // usuários não administradores liberados para recebê-la
+ }
+ 
+ func nextecStandardRead() (nextecStandardRecord, error) {
+@@ -56,7 +57,7 @@ func nextecStandardPassword() (string, int64, error) {
+ }
+ 
+ func NextecStandardStatusGet() NextecStandardStatus {
+-	st := NextecStandardStatus{}
++	st := NextecStandardStatus{Allowed: NextecStandardUsers()}
+ 	rec, err := nextecStandardRead()
+ 	current := int64(0)
+ 	if err != nil {
+diff --git a/service/nextec_standard_password_test.go b/service/nextec_standard_password_test.go
+index 8b0eae5..1cff5b5 100644
+--- a/service/nextec_standard_password_test.go
++++ b/service/nextec_standard_password_test.go
+@@ -150,6 +150,52 @@ func TestRevokedStandardPasswordDoesNotWaitForSession(t *testing.T) {
+ 	}
+ }
+ 
++// Usuário liberado recebe a senha padrão; a liberação não passa para uma conta nova com o mesmo id.
++func TestStandardPasswordGrantedUser(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	if err := db.AutoMigrate(&model.AddressBook{}, &model.User{}); err != nil {
++		t.Fatal(err)
++	}
++	oldUser := AllService.UserService
++	AllService.UserService = &UserService{}
++	t.Cleanup(func() { AllService.UserService = oldUser })
++	no := false
++	tecnico := &model.User{Username: "tecnico", IsAdmin: &no}
++	db.Create(tecnico)
++	db.Model(&model.Peer{}).Where("id = ?", peerID).Update("user_id", tecnico.Id)
++	applyStandard(t, peerID, token)
++	if names, err := NextecStandardSetUsers([]uint{tecnico.Id, tecnico.Id}); err != nil || names != "tecnico" {
++		t.Fatalf("liberar: %q %v", names, err)
++	}
++	if pw, _ := NextecConnectPassword(tecnico, peerID); pw != testStandardPassword {
++		t.Fatalf("liberado sem a senha: %q", pw)
++	}
++	if st := NextecStandardStatusGet(); len(st.Allowed) != 1 || st.Allowed[0] != tecnico.Id {
++		t.Fatalf("status: %#v", st.Allowed)
++	}
++	// Liberado sem acesso à máquina continua sem a senha.
++	db.Model(&model.Peer{}).Where("id = ?", peerID).Update("user_id", 0)
++	if pw, _ := NextecConnectPassword(tecnico, peerID); pw != "" {
++		t.Fatalf("liberação deu acesso à máquina: %q", pw)
++	}
++	db.Model(&model.Peer{}).Where("id = ?", peerID).Update("user_id", tecnico.Id)
++	db.Exec("UPDATE users SET created_at = ? WHERE id = ?", "2001-01-01 00:00:00", tecnico.Id)
++	if pw, _ := NextecConnectPassword(tecnico, peerID); pw != "" {
++		t.Fatalf("conta nova herdou a liberação: %q", pw)
++	}
++	if _, err := NextecStandardSetUsers([]uint{9999}); err == nil {
++		t.Fatal("usuário inexistente aceito")
++	}
++	if _, err := NextecStandardSetUsers(nil); err != nil {
++		t.Fatal(err)
++	}
++	if NextecStandardAllowed(tecnico) {
++		t.Fatal("liberação não foi retirada")
++	}
++}
++
+ // Quem não é administrador não recebe a senha padrão pelo Conectar, mesmo lendo o cofre da máquina.
+ func TestConnectPasswordHidesStandardFromNonAdmin(t *testing.T) {
+ 	inTempDir(t)
