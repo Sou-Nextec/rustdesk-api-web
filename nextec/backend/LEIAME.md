@@ -84,6 +84,11 @@ No login externo com Microsoft Entra ID, a API busca a foto em `graph.microsoft.
 - `nextec_device_secrets.active_standard` e `pending_standard` (colunas novas, aditivas) marcam qual senha padrão está em uso; é essa marca que decide quem troca (inclusive ao desligar a regra) e quem não a recebe no `connect-link` (só administrador). Operação pendente nunca é cancelada: o agente pode já ter aplicado.
 - Testes: `service/nextec_standard_password_test.go` e `http/controller/api/nextec_conn_audit_test.go`.
 
+## Patch 0061: liberação da senha padrão
+
+- `POST /api/admin/nextec/secrets/standard/users` (`user_ids`, `base_ids` opcional, só administrador) substitui a lista e recusa se `base_ids` não bate com a gravada; o status devolve `allowed`. Guardada em `data/nextec-settings.json` com id e data de criação da conta, para um id reaproveitado não herdar a liberação.
+- `connect-link` entrega a senha padrão a administrador ou liberado, sempre depois das regras de acesso ao cofre. O `connect` na auditoria leva "senha padrão" quando for ela. Conta sem data de criação não é liberada e leitura inválida da lista nega. Testes: `TestStandardPasswordGrantedUser`, `TestStandardGrantStaleListAndFailClosed`.
+
 ## Patch 0008: cofre de senhas
 
 Troca automática da senha permanente do RustDesk nos servidores. Um agente (tarefa agendada, a cada 5 min, como SYSTEM) pergunta ao painel se é hora de trocar, gera a senha, envia como pendente, aplica com `--password` e só então confirma. Se aplicar falhar, a senha anterior continua valendo no painel.

@@ -925,7 +925,7 @@
   const actionText = {
     connect: 'Conectou com a senha', reveal: 'Viu a senha', rotated: 'Senha trocada', rotate_now: 'Pediu troca imediata',
     policy_set: 'Mudou a regra', policy_remove: 'Removeu a regra', unenroll: 'Removeu o agente', agent_enroll: 'Agente cadastrado',
-    agent_key_new: 'Gerou chave de cadastro', standard_set: 'Cadastrou a senha padrão', standard_clear: 'Desligou a senha padrão',
+    agent_key_new: 'Gerou chave de cadastro', standard_set: 'Cadastrou a senha padrão', standard_clear: 'Desligou a senha padrão', standard_users: 'Mudou quem recebe a senha padrão',
     self_enroll: 'Máquina se inscreveu', enroll_assign: 'Atribuiu a um cliente', enroll_rule_change: 'Mudou a regra da máquina', enroll_identity_conflict: 'Recusou: identidade da máquina mudou',
     agent_identity_conflict: 'Agente recusado: identidade da máquina mudou', enroll_reject: 'Rejeitou inscrição',
     enroll_block: 'Bloqueou máquina', enroll_unblock: 'Desbloqueou máquina', enroll_key_rotate: 'Girou a credencial de inscrição',
