@@ -1,8 +1,25 @@
+diff --git a/http/controller/admin/my/nextec_connect.go b/http/controller/admin/my/nextec_connect.go
+index 1b0ef48..50ce9b6 100644
+--- a/http/controller/admin/my/nextec_connect.go
++++ b/http/controller/admin/my/nextec_connect.go
+@@ -35,7 +35,11 @@ func (ct *NextecConnect) Link(c *gin.Context) {
+ 		if ip == "" {
+ 			ip = c.ClientIP()
+ 		}
+-		service.NextecSecretAuditAdd(u, id, "connect", ip, "")
++		detail := ""
++		if service.NextecPeerUsesStandard(id) {
++			detail = "senha padrão"
++		}
++		service.NextecSecretAuditAdd(u, id, "connect", ip, detail)
+ 	}
+ 	response.Success(c, &gin.H{
+ 		"url": link, "auto_password": pw != "",
 diff --git a/http/controller/admin/nextec_secret.go b/http/controller/admin/nextec_secret.go
-index 003c987..e18a7ae 100644
+index 003c987..ede615f 100644
 --- a/http/controller/admin/nextec_secret.go
 +++ b/http/controller/admin/nextec_secret.go
-@@ -172,6 +172,25 @@ func (n *NextecSecret) StandardSet(c *gin.Context) {
+@@ -172,6 +172,26 @@ func (n *NextecSecret) StandardSet(c *gin.Context) {
  	response.Success(c, service.NextecStandardStatusGet())
  }
  
@@ -11,12 +28,13 @@ index 003c987..e18a7ae 100644
 +func (n *NextecSecret) StandardUsers(c *gin.Context) {
 +	f := &struct {
 +		UserIds []uint `json:"user_ids"`
++		Base    []uint `json:"base_ids"`
 +	}{}
 +	if err := c.ShouldBindJSON(f); err != nil {
 +		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError")+err.Error())
 +		return
 +	}
-+	names, err := service.NextecStandardSetUsers(f.UserIds)
++	names, err := service.NextecStandardSetUsers(f.UserIds, f.Base)
 +	if err != nil {
 +		response.Fail(c, 101, err.Error())
 +		return
@@ -57,15 +75,17 @@ index 2bcd5f1..de4788c 100644
  	pw, err := vaultDecrypt(d.ActiveEnc)
 diff --git a/service/nextec_standard_grant.go b/service/nextec_standard_grant.go
 new file mode 100644
-index 0000000..78d51c7
+index 0000000..5068c41
 --- /dev/null
 +++ b/service/nextec_standard_grant.go
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,163 @@
 +package service
 +
 +import (
 +	"encoding/json"
 +	"errors"
++	"sort"
++	"strconv"
 +	"strings"
 +	"time"
 +
@@ -74,7 +94,8 @@ index 0000000..78d51c7
 +)
 +
 +// Liberação da senha padrão (Nextec): além dos administradores, só os usuários desta lista a recebem no Conectar.
-+// A liberação não dá acesso a máquina nenhuma: o usuário continua precisando do acesso ao cliente.
++// O painel só entrega a senha nas máquinas que o usuário já acessa, mas quem a recebe pode usá-la em qualquer máquina
++// que use a senha padrão.
 +const settingStandardUsers = "secret_standard_users"
 +
 +// Cada liberação guarda também a data de criação da conta: um id reaproveitado depois de excluir um usuário não
@@ -86,6 +107,11 @@ index 0000000..78d51c7
 +
 +func nextecUserCreated(u *model.User) int64 {
 +	return time.Time(u.CreatedAt).Unix()
++}
++
++// Conta sem data de criação (inserida por fora) não distingue um id reaproveitado: não vale como liberação.
++func nextecCreatedOK(created int64) bool {
++	return created > 0
 +}
 +
 +func nextecStandardGrants() ([]nextecStandardGrant, error) {
@@ -117,7 +143,7 @@ index 0000000..78d51c7
 +		}
 +		// Lê a conta de novo: a data não vem em todos os caminhos que montam o usuário da sessão.
 +		current := &model.User{}
-+		return DB.Where("id = ?", u.Id).Limit(1).Find(current).Error == nil && current.Id != 0 && nextecUserCreated(current) == g.Created
++		return DB.Where("id = ?", u.Id).Limit(1).Find(current).Error == nil && current.Id != 0 && nextecCreatedOK(g.Created) && nextecUserCreated(current) == g.Created
 +	}
 +	return false
 +}
@@ -131,16 +157,36 @@ index 0000000..78d51c7
 +	}
 +	for _, g := range grants {
 +		u := &model.User{}
-+		if DB.Where("id = ?", g.ID).Limit(1).Find(u).Error == nil && u.Id != 0 && nextecUserCreated(u) == g.Created {
++		if DB.Where("id = ?", g.ID).Limit(1).Find(u).Error == nil && u.Id != 0 && nextecCreatedOK(g.Created) && nextecUserCreated(u) == g.Created {
 +			ids = append(ids, g.ID)
 +		}
 +	}
 +	return ids
 +}
 +
-+// NextecStandardSetUsers substitui a lista de liberados e devolve os nomes, para a auditoria.
-+func NextecStandardSetUsers(ids []uint) (string, error) {
-+	grants, names, seen := []nextecStandardGrant{}, []string{}, map[uint]bool{}
++// NextecStandardSetUsers substitui a lista de liberados. base é a lista que a tela mostrava: se a lista gravada mudou
++// desde então, recusa, para uma tela antiga não desfazer a retirada de alguém. Devolve o detalhe da auditoria.
++func NextecStandardSetUsers(ids []uint, base []uint) (string, error) {
++	current := map[uint]bool{}
++	for _, id := range NextecStandardUsers() {
++		current[id] = true
++	}
++	if base != nil {
++		seenBase := map[uint]bool{}
++		for _, id := range base {
++			seenBase[id] = true
++		}
++		same := len(seenBase) == len(current)
++		for id := range seenBase {
++			if !current[id] {
++				same = false
++			}
++		}
++		if !same {
++			return "", errors.New("a lista de liberados mudou desde que a tela foi aberta; feche e abra de novo")
++		}
++	}
++	grants, added, seen := []nextecStandardGrant{}, []string{}, map[uint]bool{}
 +	for _, id := range ids {
 +		if seen[id] {
 +			continue
@@ -153,9 +199,26 @@ index 0000000..78d51c7
 +		if u.Id == 0 {
 +			return "", errors.New("usuário não encontrado; atualize a tela e tente de novo")
 +		}
++		if !nextecCreatedOK(nextecUserCreated(u)) {
++			return "", errors.New("a conta " + u.Username + " não tem data de criação e não pode ser liberada")
++		}
 +		grants = append(grants, nextecStandardGrant{ID: u.Id, Created: nextecUserCreated(u)})
-+		names = append(names, u.Username)
++		if !current[id] {
++			added = append(added, u.Username)
++		}
 +	}
++	removed := []string{}
++	for id := range current {
++		if !seen[id] {
++			name := "#" + strconv.FormatUint(uint64(id), 10)
++			u := &model.User{}
++			if DB.Where("id = ?", id).Limit(1).Find(u).Error == nil && u.Id != 0 {
++				name = u.Username
++			}
++			removed = append(removed, name)
++		}
++	}
++	sort.Strings(removed)
 +	raw, err := json.Marshal(grants)
 +	if err != nil {
 +		return "", err
@@ -163,10 +226,21 @@ index 0000000..78d51c7
 +	if err := global.NextecSettingSet(settingStandardUsers, string(raw)); err != nil {
 +		return "", err
 +	}
-+	if len(names) == 0 {
-+		return "ninguém além dos administradores", nil
++	detail := "acrescentou: " + nextecNames(added) + "; retirou: " + nextecNames(removed)
++	return detail, nil
++}
++
++func nextecNames(l []string) string {
++	if len(l) == 0 {
++		return "ninguém"
 +	}
-+	return strings.Join(names, ", "), nil
++	return strings.Join(l, ", ")
++}
++
++// NextecPeerUsesStandard diz se a máquina está com a senha padrão global ativa (para a auditoria do Conectar).
++func NextecPeerUsesStandard(peerID string) bool {
++	d := &model.NextecDeviceSecret{}
++	return DB.Where("peer_id = ?", peerID).Limit(1).Find(d).Error == nil && d.ActiveStandard != 0
 +}
 diff --git a/service/nextec_standard_password.go b/service/nextec_standard_password.go
 index d5f3ec4..a3ddc27 100644
@@ -190,10 +264,18 @@ index d5f3ec4..a3ddc27 100644
  	current := int64(0)
  	if err != nil {
 diff --git a/service/nextec_standard_password_test.go b/service/nextec_standard_password_test.go
-index 8b0eae5..1cff5b5 100644
+index 8b0eae5..13c0a9b 100644
 --- a/service/nextec_standard_password_test.go
 +++ b/service/nextec_standard_password_test.go
-@@ -150,6 +150,52 @@ func TestRevokedStandardPasswordDoesNotWaitForSession(t *testing.T) {
+@@ -5,6 +5,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/lejianwen/rustdesk-api/v2/global"
+ 	"github.com/lejianwen/rustdesk-api/v2/model"
+ )
+ 
+@@ -150,6 +151,106 @@ func TestRevokedStandardPasswordDoesNotWaitForSession(t *testing.T) {
  	}
  }
  
@@ -213,7 +295,7 @@ index 8b0eae5..1cff5b5 100644
 +	db.Create(tecnico)
 +	db.Model(&model.Peer{}).Where("id = ?", peerID).Update("user_id", tecnico.Id)
 +	applyStandard(t, peerID, token)
-+	if names, err := NextecStandardSetUsers([]uint{tecnico.Id, tecnico.Id}); err != nil || names != "tecnico" {
++	if names, err := NextecStandardSetUsers([]uint{tecnico.Id, tecnico.Id}, nil); err != nil || names != "acrescentou: tecnico; retirou: ninguém" {
 +		t.Fatalf("liberar: %q %v", names, err)
 +	}
 +	if pw, _ := NextecConnectPassword(tecnico, peerID); pw != testStandardPassword {
@@ -232,14 +314,68 @@ index 8b0eae5..1cff5b5 100644
 +	if pw, _ := NextecConnectPassword(tecnico, peerID); pw != "" {
 +		t.Fatalf("conta nova herdou a liberação: %q", pw)
 +	}
-+	if _, err := NextecStandardSetUsers([]uint{9999}); err == nil {
++	if _, err := NextecStandardSetUsers([]uint{9999}, nil); err == nil {
 +		t.Fatal("usuário inexistente aceito")
 +	}
-+	if _, err := NextecStandardSetUsers(nil); err != nil {
++	if _, err := NextecStandardSetUsers(nil, nil); err != nil {
 +		t.Fatal(err)
 +	}
 +	if NextecStandardAllowed(tecnico) {
 +		t.Fatal("liberação não foi retirada")
++	}
++}
++
++// Tela antiga não desfaz a retirada de alguém, conta sem data de criação não é liberada e leitura inválida nega.
++func TestStandardGrantStaleListAndFailClosed(t *testing.T) {
++	inTempDir(t)
++	db, peerID, token := transactionTestDB(t, 1, 3, true)
++	resetNextecSessions(t)
++	if err := db.AutoMigrate(&model.AddressBook{}, &model.User{}); err != nil {
++		t.Fatal(err)
++	}
++	oldUser := AllService.UserService
++	AllService.UserService = &UserService{}
++	t.Cleanup(func() { AllService.UserService = oldUser })
++	no := false
++	a, b := &model.User{Username: "ana", IsAdmin: &no}, &model.User{Username: "beto", IsAdmin: &no}
++	if err := db.Create(a).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Create(b).Error; err != nil {
++		t.Fatal(err)
++	}
++	db.Model(&model.Peer{}).Where("id = ?", peerID).Update("user_id", a.Id)
++	applyStandard(t, peerID, token)
++	if _, err := NextecStandardSetUsers([]uint{a.Id, b.Id}, []uint{}); err != nil {
++		t.Fatal(err)
++	}
++	// Outro administrador retira a Ana; a tela antiga ainda mostra as duas.
++	if d, err := NextecStandardSetUsers([]uint{b.Id}, []uint{a.Id, b.Id}); err != nil || d != "acrescentou: ninguém; retirou: ana" {
++		t.Fatalf("retirar: %q %v", d, err)
++	}
++	if _, err := NextecStandardSetUsers([]uint{a.Id, b.Id}, []uint{a.Id, b.Id}); err == nil {
++		t.Fatal("tela antiga desfez a retirada")
++	}
++	if NextecStandardAllowed(a) {
++		t.Fatal("ana voltou a ser liberada")
++	}
++	// Sem data de criação não libera.
++	db.Exec("UPDATE users SET created_at = NULL WHERE id = ?", a.Id)
++	if _, err := NextecStandardSetUsers([]uint{a.Id}, nil); err == nil {
++		t.Fatal("conta sem data de criação aceita")
++	}
++	// Lista gravada ilegível nega, sem liberar ninguém.
++	if err := global.NextecSettingSet(settingStandardUsers, "{quebrado"); err != nil {
++		t.Fatal(err)
++	}
++	if NextecStandardAllowed(b) {
++		t.Fatal("lista ilegível liberou")
++	}
++	if pw, _ := NextecConnectPassword(b, peerID); pw != "" {
++		t.Fatalf("lista ilegível entregou a senha: %q", pw)
++	}
++	if !NextecPeerUsesStandard(peerID) {
++		t.Fatal("máquina com senha padrão não identificada")
 +	}
 +}
 +

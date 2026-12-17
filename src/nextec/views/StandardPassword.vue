@@ -3,7 +3,7 @@
     <div class="nx-std-text">
       <h3 class="nx-std-title">Senha padrão global</h3>
       <p>{{ description }}</p>
-      <p v-if="!failed && allowedCount">Liberar não dá acesso a máquinas: a pessoa continua precisando do acesso ao cliente.</p>
+      <p v-if="!failed && allowedCount">O painel só entrega a senha nas máquinas que a pessoa já acessa, mas quem a recebe pode usá-la em qualquer máquina com a senha padrão, de qualquer cliente.</p>
       <p v-if="status.outdated">{{ status.outdated }} máquina(s) ainda com uma senha padrão antiga: trocam na próxima consulta do agente. Máquina desligada, sem agente atualizado ou removida continua com ela.</p>
     </div>
     <div class="nx-std-actions">
@@ -15,7 +15,7 @@
       </template>
     </div>
     <el-dialog v-model="users.visible" title="Quem recebe a senha padrão" width="min(520px, 92vw)" append-to-body>
-      <p>Administradores sempre recebem. Quem for liberado aqui recebe a senha no Conectar das máquinas que já pode acessar. Ela vale em todos os clientes: ao retirar alguém, troque a senha padrão.</p>
+      <p>Administradores sempre recebem. Quem for liberado aqui recebe a senha no Conectar das máquinas que já pode acessar e passa a saber a senha de todos os clientes. Ao retirar alguém, troque a senha padrão. Quem for promovido a administrador sai desta lista.</p>
       <el-select v-model="users.selected" multiple filterable :loading="users.loading" placeholder="Escolha os usuários" style="width: 100%">
         <el-option v-for="u in users.options" :key="u.id" :label="u.nickname ? `${u.nickname} (${u.username})` : u.username" :value="u.id"/>
       </el-select>
@@ -40,24 +40,31 @@
   const allowedCount = computed(() => (status.value.allowed || []).length)
   const allowedText = computed(() => allowedCount.value ? `só administradores e ${allowedCount.value} usuário(s) liberado(s)` : 'só administradores')
 
-  const users = reactive({ visible: false, loading: false, saving: false, options: [], selected: [] })
+  const users = reactive({ visible: false, loading: false, saving: false, options: [], selected: [], base: [] })
   const openUsers = async () => {
-    Object.assign(users, { visible: true, loading: true, saving: false, options: [], selected: [] })
-    const res = await userList({ page: 1, page_size: 9999 }).catch(() => false)
+    Object.assign(users, { visible: true, loading: true, saving: false, options: [], selected: [], base: [] })
+    // Consulta de novo: a lista pode ter mudado desde que a tela foi aberta.
+    const [res, st] = await Promise.all([userList({ page: 1, page_size: 9999 }).catch(() => false), secretsStandard().catch(() => false)])
     users.loading = false
-    if (!res) { users.visible = false; return }
+    if (!res || !st) { users.visible = false; return }
+    status.value = st.data
     users.options = (res.data.list || []).filter(u => !u.is_admin)
+    users.base = [...(st.data.allowed || [])]
     const ids = new Set(users.options.map(u => u.id))
-    users.selected = (status.value.allowed || []).filter(id => ids.has(id))
+    users.selected = users.base.filter(id => ids.has(id))
   }
   const saveUsers = async () => {
     users.saving = true
-    const res = await secretsStandardUsers(users.selected).catch(() => false)
+    const res = await secretsStandardUsers(users.selected, users.base).catch(() => false)
     users.saving = false
     if (!res) return
     status.value = res.data
     users.visible = false
+    const removed = users.base.filter(id => !users.selected.includes(id))
     ElMessage.success('Liberação salva.')
+    if (!removed.length || !status.value.configured) return
+    const troca = await ElMessageBox.confirm('Quem saiu da lista continua sabendo a senha padrão atual. Trocar a senha padrão agora?', 'Retirada de liberação', { confirmButtonText: 'Trocar agora', cancelButtonText: 'Depois', type: 'warning' }).then(() => true, () => false)
+    if (troca) set()
   }
 
   const description = computed(() => {

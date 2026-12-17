@@ -49,7 +49,7 @@ export const secretsAudit = () => request({ url: '/nextec/secrets/audit' })
 export const secretsStandard = () => request({ url: '/nextec/secrets/standard' })
 export const secretsStandardSet = (password) => request({ url: '/nextec/secrets/standard', method: 'post', data: { password } })
 export const secretsStandardClear = () => request({ url: '/nextec/secrets/standard/clear', method: 'post', data: {} })
-export const secretsStandardUsers = (userIds) => request({ url: '/nextec/secrets/standard/users', method: 'post', data: { user_ids: userIds } })
+export const secretsStandardUsers = (userIds, baseIds) => request({ url: '/nextec/secrets/standard/users', method: 'post', data: { user_ids: userIds, base_ids: baseIds } })
 
 // patch 0009: atualização do app pelo painel (somente admin)
 export const updatesOverview = () => request({ url: '/nextec/updates' })
