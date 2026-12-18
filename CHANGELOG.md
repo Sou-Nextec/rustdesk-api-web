@@ -4,7 +4,7 @@ Cada versão segue o padrão `maior.menor.correção`. Esta página aparece no p
 
 ## 2.14.1
 
-Teste automático que garante que todas as rotas `/nextec` (cofre, senha padrão, liberações) recusam quem não é administrador. Sem mudança de comportamento.
+Teste automático que garante que todas as rotas de administração `/nextec` do painel (cofre, senha padrão, liberações) recusam quem não é administrador. Sem mudança de comportamento.
 
 ## 2.14.0
 
