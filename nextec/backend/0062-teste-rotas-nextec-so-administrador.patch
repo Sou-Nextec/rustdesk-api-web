@@ -1,0 +1,64 @@
+diff --git a/http/router/nextec_admin_only_test.go b/http/router/nextec_admin_only_test.go
+new file mode 100644
+index 0000000..378fc41
+--- /dev/null
++++ b/http/router/nextec_admin_only_test.go
+@@ -0,0 +1,58 @@
++package router
++
++import (
++	"encoding/json"
++	"io"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/lejianwen/rustdesk-api/v2/global"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"github.com/lejianwen/rustdesk-api/v2/service"
++	"github.com/nicksnyder/go-i18n/v2/i18n"
++	log "github.com/sirupsen/logrus"
++	"golang.org/x/text/language"
++)
++
++// Toda rota /nextec (cofre, senha padrão, liberações, auditoria) é só de administrador: um usuário comum recebe 403
++// antes de o controlador rodar. Protege o vínculo com AdminPrivilege se o roteador for reorganizado.
++func TestNextecRoutesRequireAdministrator(t *testing.T) {
++	oldAll, oldLocalizer, oldLogger := service.AllService, global.Localizer, global.Logger
++	service.AllService = &service.Service{}
++	global.Logger = log.New()
++	global.Logger.SetOutput(io.Discard)
++	bundle := i18n.NewBundle(language.English)
++	global.Localizer = func(string) *i18n.Localizer { return i18n.NewLocalizer(bundle, "en") }
++	t.Cleanup(func() { service.AllService, global.Localizer, global.Logger = oldAll, oldLocalizer, oldLogger })
++
++	no := false
++	r := gin.New()
++	g := r.Group("/api/admin")
++	g.Use(func(c *gin.Context) { c.Set("curUser", &model.User{IsAdmin: &no}); c.Next() })
++	NextecBind(g)
++
++	seen := map[string]bool{}
++	for _, route := range r.Routes() {
++		if !strings.HasPrefix(route.Path, "/api/admin/nextec/") {
++			continue
++		}
++		seen[route.Path] = true
++		w := httptest.NewRecorder()
++		req := httptest.NewRequest(route.Method, route.Path, strings.NewReader(`{}`))
++		req.Header.Set("Content-Type", "application/json")
++		r.ServeHTTP(w, req)
++		var result struct {
++			Code int `json:"code"`
++		}
++		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Code != 403 {
++			t.Fatalf("usuário comum chegou a %s %s: %s", route.Method, route.Path, w.Body.String())
++		}
++	}
++	for _, must := range []string{"/api/admin/nextec/secrets/standard/users", "/api/admin/nextec/secrets/standard", "/api/admin/nextec/secrets"} {
++		if !seen[must] {
++			t.Fatalf("rota %s não registrada: o teste não está cobrindo o grupo", must)
++		}
++	}
++}

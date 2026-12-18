@@ -89,6 +89,10 @@ No login externo com Microsoft Entra ID, a API busca a foto em `graph.microsoft.
 - `POST /api/admin/nextec/secrets/standard/users` (`user_ids`, `base_ids` opcional, só administrador) substitui a lista e recusa se `base_ids` não bate com a gravada; o status devolve `allowed`. Guardada em `data/nextec-settings.json` com id e data de criação da conta, para um id reaproveitado não herdar a liberação.
 - `connect-link` entrega a senha padrão a administrador ou liberado, sempre depois das regras de acesso ao cofre. O `connect` na auditoria leva "senha padrão" quando for ela. Conta sem data de criação não é liberada e leitura inválida da lista nega. Testes: `TestStandardPasswordGrantedUser`, `TestStandardGrantStaleListAndFailClosed`.
 
+## Patch 0062: teste das rotas /nextec
+
+- `TestNextecRoutesRequireAdministrator` percorre todas as rotas do grupo `/nextec` com um usuário comum e exige 403. Falha se alguém tirar `AdminPrivilege` do grupo.
+
 ## Patch 0008: cofre de senhas
 
 Troca automática da senha permanente do RustDesk nos servidores. Um agente (tarefa agendada, a cada 5 min, como SYSTEM) pergunta ao painel se é hora de trocar, gera a senha, envia como pendente, aplica com `--password` e só então confirma. Se aplicar falhar, a senha anterior continua valendo no painel.

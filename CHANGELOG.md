@@ -2,6 +2,10 @@
 
 Cada versão segue o padrão `maior.menor.correção`. Esta página aparece no painel em **Novidades** (menu do usuário).
 
+## 2.14.1
+
+Teste automático que garante que todas as rotas de administração `/nextec` do painel (cofre, senha padrão, liberações) recusam quem não é administrador. Sem mudança de comportamento.
+
 ## 2.14.0
 
 Liberação da senha padrão para usuários que não são administradores.
